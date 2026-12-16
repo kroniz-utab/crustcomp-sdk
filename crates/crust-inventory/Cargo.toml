@@ -1,0 +1,24 @@
+[package]
+name = "crust-inventory"
+description = "Seismic station response inventory: StationXML, SC3ML and dataless SEED parsing with mmap-backed reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["stationxml", "seismology", "inventory"]
+categories = ["science", "parser-implementations"]
+readme = "README.md"
+
+[dependencies]
+crust-config = { workspace = true }
+memmap2 = { workspace = true }
+quick-xml = { workspace = true }
+rkyv = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

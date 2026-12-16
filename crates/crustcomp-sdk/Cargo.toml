@@ -1,0 +1,20 @@
+[package]
+name = "crustcomp-sdk"
+description = "Facade for the CrustComP plugin SDK: config, IPC, inventory and plugin lifecycle re-exports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["plugin", "sdk", "seismology"]
+categories = ["api-bindings"]
+readme = "README.md"
+
+[dependencies]
+crust-config = { workspace = true }
+crust-inventory = { workspace = true }
+crust-ipc = { workspace = true }
+crust-plugin-sdk = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true

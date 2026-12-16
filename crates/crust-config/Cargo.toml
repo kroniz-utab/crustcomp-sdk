@@ -1,0 +1,19 @@
+[package]
+name = "crust-config"
+description = "Layered TOML/env configuration loader for CrustComP plugins and hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["configuration", "toml", "seismology"]
+categories = ["config"]
+readme = "README.md"
+
+[dependencies]
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }

@@ -1,0 +1,37 @@
+[workspace]
+members = [
+    "crates/crust-config",
+    "crates/crust-inventory",
+    "crates/crust-ipc",
+    "crates/crust-plugin-sdk",
+    "crates/crustcomp-sdk",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/kroniz-utab/crustcomp-sdk"
+rust-version = "1.85"
+
+[workspace.dependencies]
+# Internal crates: path for local development, version once published.
+crust-config = { version = "0.1.0", path = "crates/crust-config" }
+crust-inventory = { version = "0.1.0", path = "crates/crust-inventory" }
+crust-ipc = { version = "0.1.0", path = "crates/crust-ipc" }
+crust-plugin-sdk = { version = "0.1.0", path = "crates/crust-plugin-sdk" }
+crustcomp-sdk = { version = "0.1.0", path = "crates/crustcomp-sdk" }
+
+# Third-party
+libc = "0.2"
+memmap2 = "0.9"
+quick-xml = "0.42"
+rcgen = "0.13"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"

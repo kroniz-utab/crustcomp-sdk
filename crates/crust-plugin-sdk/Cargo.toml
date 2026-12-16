@@ -1,0 +1,25 @@
+[package]
+name = "crust-plugin-sdk"
+description = "CrustComP plugin SDK: lifecycle, scope, events and host communication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["plugin", "sdk", "seismology"]
+categories = ["api-bindings"]
+readme = "README.md"
+
+[dependencies]
+crust-config = { workspace = true }
+crust-inventory = { workspace = true }
+crust-ipc = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+tempfile = { workspace = true }

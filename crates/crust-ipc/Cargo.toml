@@ -1,0 +1,23 @@
+[package]
+name = "crust-ipc"
+description = "Shared-memory ring buffer, mmap IPC transport, and TLS framing between CrustComP host and plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["ipc", "shared-memory", "mmap"]
+categories = ["os", "network-programming"]
+readme = "README.md"
+
+[dependencies]
+libc = { workspace = true }
+memmap2 = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
