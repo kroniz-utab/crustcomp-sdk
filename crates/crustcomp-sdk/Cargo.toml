@@ -1,7 +1,7 @@
 [package]
 name = "crustcomp-sdk"
-description = "Facade for the CrustComP plugin SDK: config, IPC, inventory and plugin lifecycle re-exports"
-version.workspace = true
+description = "Facade for the CrustComP plugin SDK: config, IPC, inventory, marketplace, auth, recordstream, logging and plugin lifecycle re-exports"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -15,6 +15,10 @@ crust-config = { workspace = true }
 crust-inventory = { workspace = true }
 crust-ipc = { workspace = true }
 crust-plugin-sdk = { workspace = true }
+crust-marketplace = { workspace = true }
+crust-auth = { workspace = true }
+crust-recordstream = { workspace = true }
+crust-logging = { workspace = true }
 
 [package.metadata.docs.rs]
 all-features = true

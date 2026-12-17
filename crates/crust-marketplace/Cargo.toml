@@ -1,0 +1,25 @@
+[package]
+name = "crust-marketplace"
+description = "Plugin marketplace manifest, archive verification, signature checking, and dependency resolution for CrustComP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["marketplace", "plugins", "seismology"]
+categories = ["config", "science"]
+readme = "README.md"
+
+[dependencies]
+crust-config = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+zstd = { workspace = true }
