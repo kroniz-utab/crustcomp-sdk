@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "crust-auth"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "axum",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "crust-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "serde",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "crust-inventory"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crust-config",
  "memmap2",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "crust-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "memmap2",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "crust-logging"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crust-config",
  "serde",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "crust-marketplace"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crust-config",
  "ed25519-dalek",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "crust-plugin-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crust-config",
  "crust-inventory",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "crust-recordstream"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crust-ipc",
  "crust-mseed",

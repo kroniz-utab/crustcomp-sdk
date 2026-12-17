@@ -13,7 +13,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/kroniz-utab/crustcomp-sdk"
@@ -28,14 +28,14 @@ expect_used = "deny"
 
 [workspace.dependencies]
 # Internal crates: path for local development, version once published.
-crust-config = { version = "0.1.0", path = "crates/crust-config" }
-crust-inventory = { version = "0.1.0", path = "crates/crust-inventory" }
-crust-ipc = { version = "0.1.0", path = "crates/crust-ipc" }
-crust-logging = { version = "0.1.0", path = "crates/crust-logging" }
-crust-marketplace = { version = "0.1.0", path = "crates/crust-marketplace" }
-crust-plugin-sdk = { version = "0.1.0", path = "crates/crust-plugin-sdk" }
-crust-recordstream = { version = "0.1.0", path = "crates/crust-recordstream" }
-crust-auth = { version = "0.1.0", path = "crates/crust-auth" }
+crust-config = { version = "0.1.1", path = "crates/crust-config" }
+crust-inventory = { version = "0.1.1", path = "crates/crust-inventory" }
+crust-ipc = { version = "0.1.1", path = "crates/crust-ipc" }
+crust-logging = { version = "0.1.1", path = "crates/crust-logging" }
+crust-marketplace = { version = "0.1.1", path = "crates/crust-marketplace" }
+crust-plugin-sdk = { version = "0.1.1", path = "crates/crust-plugin-sdk" }
+crust-recordstream = { version = "0.1.1", path = "crates/crust-recordstream" }
+crust-auth = { version = "0.1.1", path = "crates/crust-auth" }
 crustcomp-sdk = { version = "0.1.1", path = "crates/crustcomp-sdk" }
 
 # Published peer crates from seedcrust-sdk.
