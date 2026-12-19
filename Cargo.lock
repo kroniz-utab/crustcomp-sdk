@@ -350,9 +350,9 @@ dependencies = [
 
 [[package]]
 name = "crust-slink-proto"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88fdb9d09977836cd58783401a10d6d1bfe567ed5346e1b229a43828f88a0596"
+checksum = "b8ea30ab812db8509bb13bd39d00cd9035745bd0e7a79d83e01d0286b2e9872a"
 dependencies = [
  "crust-mseed",
  "serde",
