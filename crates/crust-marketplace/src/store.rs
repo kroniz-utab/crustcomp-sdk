@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crust_config::CrustRoot;
+use semver::Version;
 use tempfile::TempDir;
 
 use crate::archive::{extract_plugin_archive, sha256_hex};
@@ -17,8 +18,8 @@ use crate::manifest::{
     validate_plugin_name,
 };
 use crate::source::{
-    classify_source, fetch_archive_bytes, load_cached_catalog, marketplace_cache_dir,
-    sync_marketplace_catalog, write_file_atomic,
+    classify_source, ensure_encrypted, fetch_archive_bytes, load_cached_catalog,
+    marketplace_cache_dir, sync_marketplace_catalog, write_file_atomic,
 };
 
 /// Search result entry returned by [`search_plugins`].
@@ -37,6 +38,18 @@ pub struct InstalledPluginSummary {
     pub record: InstalledPluginRecord,
     /// `true` if an existing installation was upgraded; `false` for fresh install.
     pub upgraded: bool,
+}
+
+/// Operator opt-ins for [`install_target_with`] and [`upgrade_target_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstallOptions {
+    /// Overwrite an existing install and skip platform, API, IPC and dependency checks. Archives
+    /// from a Marketplace are still checked against its catalog (SHA-256, signature, name, version).
+    pub force: bool,
+    /// Accept a Marketplace version that is lower than, or not comparable with, the installed one.
+    pub allow_downgrade: bool,
+    /// Accept an unencrypted source or archive URL from a signed Marketplace.
+    pub allow_insecure: bool,
 }
 
 /// Path to `$CRUSTCOMP_ROOT/etc/marketplaces.toml`.
@@ -95,11 +108,24 @@ fn save_installed_registry(
     write_file_atomic(&path, rendered.as_bytes())
 }
 
-/// Register a new Marketplace under `name` pointing at `source`, syncing its `marketplace.toml`.
+/// [`add_marketplace_with`] without `allow_insecure`.
 pub fn add_marketplace(
     root: &CrustRoot,
     name: &str,
     source: &str,
+) -> Result<RegisteredMarketplace, MarketplaceError> {
+    add_marketplace_with(root, name, source, false)
+}
+
+/// Register a new Marketplace under `name` pointing at `source`, syncing its `marketplace.toml`.
+///
+/// An unencrypted `source` is refused unless it is a loopback address, or `allow_insecure` is set
+/// and the catalog publishes a `public_key`.
+pub fn add_marketplace_with(
+    root: &CrustRoot,
+    name: &str,
+    source: &str,
+    allow_insecure: bool,
 ) -> Result<RegisteredMarketplace, MarketplaceError> {
     validate_identifier("marketplace", name)?;
     let mut reg = load_marketplaces(root)?;
@@ -108,7 +134,7 @@ pub fn add_marketplace(
     }
 
     let kind = classify_source(source)?;
-    let catalog = sync_marketplace_catalog(root, name, source, kind, None)?;
+    let catalog = sync_marketplace_catalog(root, name, source, kind, None, allow_insecure)?;
     let entry = RegisteredMarketplace {
         name: name.to_string(),
         source: source.to_string(),
@@ -129,10 +155,19 @@ pub fn list_marketplaces(root: &CrustRoot) -> Result<Vec<RegisteredMarketplace>,
     Ok(load_marketplaces(root)?.marketplaces)
 }
 
-/// Refresh cached `marketplace.toml` for one Marketplace, or all registered Marketplaces when `name` is `None`.
+/// [`update_marketplaces_with`] without `allow_insecure`.
 pub fn update_marketplaces(
     root: &CrustRoot,
     name: Option<&str>,
+) -> Result<Vec<String>, MarketplaceError> {
+    update_marketplaces_with(root, name, false)
+}
+
+/// Refresh cached `marketplace.toml` for one Marketplace, or all registered Marketplaces when `name` is `None`.
+pub fn update_marketplaces_with(
+    root: &CrustRoot,
+    name: Option<&str>,
+    allow_insecure: bool,
 ) -> Result<Vec<String>, MarketplaceError> {
     let mut reg = load_marketplaces(root)?;
     if let Some(target) = name {
@@ -150,7 +185,7 @@ pub fn update_marketplaces(
         .iter_mut()
         .filter(|m| name.is_none_or(|target| m.name == target))
     {
-        match sync_pinned(root, mkt) {
+        match sync_pinned(root, mkt, allow_insecure) {
             Ok(pinned_now) => {
                 newly_pinned |= pinned_now;
                 updated.push(mkt.name.clone());
@@ -170,6 +205,7 @@ pub fn update_marketplaces(
 fn sync_pinned(
     root: &CrustRoot,
     mkt: &mut RegisteredMarketplace,
+    allow_insecure: bool,
 ) -> Result<bool, MarketplaceError> {
     // Registries written before key pinning (`key_pinned == false`, `public_key == None`) fall
     // back to the last synced catalog's key. With neither a recorded decision nor a readable cache
@@ -190,8 +226,14 @@ fn sync_pinned(
             .marketplace
             .public_key,
     };
-    let catalog =
-        sync_marketplace_catalog(root, &mkt.name, &mkt.source, mkt.kind, pinned.as_deref())?;
+    let catalog = sync_marketplace_catalog(
+        root,
+        &mkt.name,
+        &mkt.source,
+        mkt.kind,
+        pinned.as_deref(),
+        allow_insecure,
+    )?;
     let mut changed = !mkt.key_pinned;
     mkt.key_pinned = true;
     if mkt.public_key.is_none()
@@ -264,30 +306,40 @@ pub fn search_plugins(
     Ok(hits)
 }
 
-/// Install a Plugin (`<plugin>@<marketplace>` or `<path.tar.zst>`) or a Bundle (`--bundle <bundle>@<marketplace>`).
-///
-/// Setting `force` to `true` skips SHA-256, Ed25519 signature, catalog-to-manifest, and
-/// compatibility checks (and allows overwriting an existing install); never pass `force = true`
-/// for archives or Marketplaces from an untrusted or possibly compromised source.
+/// [`install_target_with`] with only [`InstallOptions::force`] chosen.
 pub fn install_target(
     root: &CrustRoot,
     target: &str,
     bundle: bool,
     force: bool,
 ) -> Result<Vec<InstalledPluginSummary>, MarketplaceError> {
+    let opts = InstallOptions {
+        force,
+        ..InstallOptions::default()
+    };
+    install_target_with(root, target, bundle, &opts)
+}
+
+/// Install a Plugin (`<plugin>@<marketplace>` or `<path.tar.zst>`) or a Bundle (`--bundle <bundle>@<marketplace>`).
+pub fn install_target_with(
+    root: &CrustRoot,
+    target: &str,
+    bundle: bool,
+    opts: &InstallOptions,
+) -> Result<Vec<InstalledPluginSummary>, MarketplaceError> {
     if bundle {
         let (bundle_name, mkt_name) = parse_at_target(target)?;
-        return install_bundle(root, bundle_name, mkt_name, force);
+        return install_bundle(root, bundle_name, mkt_name, opts);
     }
 
     let tarball_path = Path::new(target);
     if is_local_archive_target(target) {
-        let summary = install_from_local_tarball(root, tarball_path, false, force)?;
+        let summary = install_from_local_tarball(root, tarball_path, false, opts.force)?;
         return Ok(vec![summary]);
     }
 
     if let Some((plugin_name, mkt_name)) = try_parse_at_target(target)? {
-        let summary = install_from_marketplace(root, plugin_name, mkt_name, false, force)?;
+        let summary = install_from_marketplace(root, plugin_name, mkt_name, false, opts)?;
         return Ok(vec![summary]);
     }
 
@@ -300,23 +352,32 @@ fn is_local_archive_target(target: &str) -> bool {
     target.ends_with(".tar.zst") || target.contains('/')
 }
 
-/// Upgrade an already-installed Plugin (`<name>@<marketplace>` or local `<path.tar.zst>`).
-///
-/// Setting `force` to `true` skips SHA-256, Ed25519 signature, catalog-to-manifest, and
-/// compatibility checks; never pass `force = true` for archives or Marketplaces from an
-/// untrusted or possibly compromised source.
+/// [`upgrade_target_with`] with only [`InstallOptions::force`] chosen.
 pub fn upgrade_target(
     root: &CrustRoot,
     target: &str,
     force: bool,
 ) -> Result<InstalledPluginSummary, MarketplaceError> {
+    let opts = InstallOptions {
+        force,
+        ..InstallOptions::default()
+    };
+    upgrade_target_with(root, target, &opts)
+}
+
+/// Upgrade an already-installed Plugin (`<name>@<marketplace>` or local `<path.tar.zst>`).
+pub fn upgrade_target_with(
+    root: &CrustRoot,
+    target: &str,
+    opts: &InstallOptions,
+) -> Result<InstalledPluginSummary, MarketplaceError> {
     let tarball_path = Path::new(target);
     if is_local_archive_target(target) {
-        return install_from_local_tarball(root, tarball_path, true, force);
+        return install_from_local_tarball(root, tarball_path, true, opts.force);
     }
 
     if let Some((plugin_name, mkt_name)) = try_parse_at_target(target)? {
-        return install_from_marketplace(root, plugin_name, mkt_name, true, force);
+        return install_from_marketplace(root, plugin_name, mkt_name, true, opts);
     }
 
     Err(MarketplaceError::InvalidTarget(target.to_string()))
@@ -410,11 +471,15 @@ fn stage_marketplace_plugin(
     entry: &CatalogPluginEntry,
     installed_names: &BTreeSet<String>,
     planned_names: &BTreeSet<String>,
-    force: bool,
+    opts: &InstallOptions,
 ) -> Result<StagedPlugin, MarketplaceError> {
     validate_plugin_name(&entry.name)?;
+    // `entry.archive` may be an absolute URL that bypasses the Marketplace source.
+    let signed = mkt.public_key.is_some();
+    ensure_encrypted(&mkt.source, opts.allow_insecure, signed)?;
+    ensure_encrypted(&entry.archive, opts.allow_insecure, signed)?;
     let archive_bytes = fetch_archive_bytes(root, mkt, &entry.archive)?;
-    let verified_sha = verify_catalog_archive_integrity(catalog, entry, &archive_bytes, force)?;
+    let verified_sha = verify_catalog_archive_integrity(catalog, entry, &archive_bytes, false)?;
 
     let plugins_dir = root.plugins_dir();
     fs::create_dir_all(&plugins_dir).map_err(|source| MarketplaceError::Io {
@@ -430,8 +495,8 @@ fn stage_marketplace_plugin(
         })?;
 
     let manifest = extract_plugin_archive(&archive_bytes, staged_dir.path())?;
-    verify_catalog_matches_manifest(entry, &manifest, force)?;
-    verify_manifest_compatibility(&manifest, installed_names, planned_names, force)?;
+    verify_catalog_matches_manifest(entry, &manifest, false)?;
+    verify_manifest_compatibility(&manifest, installed_names, planned_names, opts.force)?;
 
     let record = InstalledPluginRecord {
         name: manifest.name.clone(),
@@ -452,12 +517,39 @@ fn stage_marketplace_plugin(
     Ok(StagedPlugin { staged_dir, record })
 }
 
+/// Refuse a version that is lower than, or not comparable with, the installed one. The same
+/// version string always passes, so a reinstall works whatever its format.
+fn refuse_downgrade(
+    installed: &InstalledRegistry,
+    entry: &CatalogPluginEntry,
+    allow_downgrade: bool,
+) -> Result<(), MarketplaceError> {
+    let Some(current) = installed.plugins.iter().find(|p| p.name == entry.name) else {
+        return Ok(());
+    };
+    if allow_downgrade || current.version == entry.version {
+        return Ok(());
+    }
+    if let (Ok(have), Ok(offered)) = (
+        Version::parse(&current.version),
+        Version::parse(&entry.version),
+    ) && offered.cmp_precedence(&have).is_ge()
+    {
+        return Ok(());
+    }
+    Err(MarketplaceError::DowngradeRefused {
+        plugin: entry.name.clone(),
+        installed: current.version.clone(),
+        offered: entry.version.clone(),
+    })
+}
+
 fn install_from_marketplace(
     root: &CrustRoot,
     plugin_name: &str,
     mkt_name: &str,
     expect_upgrade: bool,
-    force: bool,
+    opts: &InstallOptions,
 ) -> Result<InstalledPluginSummary, MarketplaceError> {
     validate_plugin_name(plugin_name)?;
     let (mkt, catalog) = lookup_marketplace(root, mkt_name)?;
@@ -478,11 +570,12 @@ fn install_from_marketplace(
             plugin_name.to_string(),
         ));
     }
-    if !expect_upgrade && is_installed && !force {
+    if !expect_upgrade && is_installed && !opts.force {
         return Err(MarketplaceError::PluginAlreadyInstalled(
             plugin_name.to_string(),
         ));
     }
+    refuse_downgrade(&installed, &entry, opts.allow_downgrade)?;
 
     let installed_names: BTreeSet<String> =
         installed.plugins.iter().map(|p| p.name.clone()).collect();
@@ -495,7 +588,7 @@ fn install_from_marketplace(
         &entry,
         &installed_names,
         &planned_names,
-        force,
+        opts,
     )?;
 
     activate_staged_plugin(root, staged, is_installed, None)
@@ -571,7 +664,7 @@ fn install_bundle(
     root: &CrustRoot,
     bundle_name: &str,
     mkt_name: &str,
-    force: bool,
+    opts: &InstallOptions,
 ) -> Result<Vec<InstalledPluginSummary>, MarketplaceError> {
     let (mkt, catalog) = lookup_marketplace(root, mkt_name)?;
     let members =
@@ -613,9 +706,10 @@ fn install_bundle(
     for entry in &ordered {
         let is_installed =
             installed_names.contains(&entry.name) || root.plugins_dir().join(&entry.name).exists();
-        if is_installed && !force {
+        if is_installed && !opts.force {
             return Err(MarketplaceError::PluginAlreadyInstalled(entry.name.clone()));
         }
+        refuse_downgrade(&installed, entry, opts.allow_downgrade)?;
         let staged = stage_marketplace_plugin(
             root,
             &mkt,
@@ -623,7 +717,7 @@ fn install_bundle(
             entry,
             &installed_names,
             &planned_names,
-            force,
+            opts,
         )?;
         if !staged_names.insert(staged.record.name.clone()) {
             return Err(MarketplaceError::ActivationFailed {
@@ -1305,11 +1399,21 @@ mod tests {
     /// Publish `plugins` (all with binary `bin`) into `mkt_dir`, signed with `secret` when set.
     /// Also declares a bundle `all` containing every plugin.
     fn publish_mkt(mkt_dir: &Path, plugins: &[&str], secret: Option<[u8; 32]>, bin: &[u8]) {
+        publish_mkt_version(mkt_dir, plugins, secret, bin, "0.1.0");
+    }
+
+    fn publish_mkt_version(
+        mkt_dir: &Path,
+        plugins: &[&str],
+        secret: Option<[u8; 32]>,
+        bin: &[u8],
+        version: &str,
+    ) {
         fs::create_dir_all(mkt_dir.join("archives")).expect("archives");
         let mut entries = Vec::new();
         let mut public_key = None;
         for name in plugins {
-            let manifest = sample_manifest(name, "0.1.0");
+            let manifest = sample_manifest(name, version);
             let bytes = build_plugin_archive_bytes(&PluginArchiveInput {
                 manifest: &manifest,
                 defaults_toml: None,
@@ -1371,6 +1475,121 @@ mod tests {
             .find(|m| m.name == name)
             .expect("registered")
             .public_key
+    }
+
+    fn edit_catalog(mkt_dir: &Path, f: impl Fn(&mut MarketplaceCatalog)) {
+        let path = mkt_dir.join("marketplace.toml");
+        let raw = fs::read_to_string(&path).expect("read catalog");
+        let mut catalog = MarketplaceCatalog::from_toml_str(&path, &raw).expect("parse catalog");
+        f(&mut catalog);
+        fs::write(&path, catalog.to_toml_string().expect("toml")).expect("write catalog");
+    }
+
+    #[test]
+    fn force_never_skips_checksum_or_signature() {
+        let temp = TempDir::new().expect("tempdir");
+        let mkt = temp.path().join("mkt");
+        let root = init_root(&temp);
+        publish_mkt(&mkt, &["seedcrust"], Some([1; 32]), b"bin");
+        add_mkt(&root, "local", &mkt);
+
+        let archive = mkt.join("archives/seedcrust.tar.zst");
+        let good = fs::read(&archive).expect("read archive");
+        fs::write(&archive, [good.as_slice(), b"x"].concat()).expect("tamper");
+        for bundle in [None, Some("all@local")] {
+            let target = bundle.unwrap_or("seedcrust@local");
+            let err = install_target(&root, target, bundle.is_some(), true).expect_err("sha");
+            assert!(matches!(err, MarketplaceError::ChecksumMismatch { .. }));
+        }
+
+        fs::write(&archive, good).expect("restore");
+        edit_catalog(&mkt, |c| c.plugins[0].signature = Some("0".repeat(128)));
+        update_marketplaces(&root, None).expect("update");
+        let err = install_target(&root, "seedcrust@local", false, true).expect_err("signature");
+        assert!(matches!(err, MarketplaceError::InvalidSignature { .. }));
+        assert_nothing_installed(&root, &["seedcrust"]);
+    }
+
+    #[test]
+    fn downgrade_needs_its_own_flag() {
+        let temp = TempDir::new().expect("tempdir");
+        let mkt = temp.path().join("mkt");
+        let root = init_root(&temp);
+        let publish = |version: &str| {
+            publish_mkt_version(&mkt, &["seedcrust"], None, b"bin", version);
+            update_marketplaces(&root, None).expect("update");
+        };
+        publish("0.1.0-nightly");
+        add_mkt(&root, "local", &mkt);
+        install_target(&root, "seedcrust@local", false, false).expect("install");
+        for newer in ["0.1.0-nightly.2", "0.1.0", "0.1.0", "0.2.0"] {
+            publish(newer);
+            upgrade_target(&root, "seedcrust@local", false).expect(newer);
+        }
+
+        // Lower, then not comparable: `force` alone never replaces the flag, bundles included.
+        let allow = InstallOptions {
+            force: true,
+            allow_downgrade: true,
+            allow_insecure: false,
+        };
+        for refused in ["0.2.0-nightly.9", "0.1.4b-nightly", "0.3.0"] {
+            publish(refused);
+            for err in [
+                upgrade_target(&root, "seedcrust@local", true).expect_err(refused),
+                install_target(&root, "seedcrust@local", false, true).expect_err(refused),
+                install_target(&root, "all@local", true, true).expect_err(refused),
+            ] {
+                assert!(matches!(err, MarketplaceError::DowngradeRefused { .. }));
+                assert!(err.to_string().contains("--allow-downgrade"));
+            }
+            upgrade_target_with(&root, "seedcrust@local", &allow).expect(refused);
+            // The same version can be reinstalled whatever its format.
+            install_target(&root, "seedcrust@local", false, true).expect("reinstall");
+        }
+
+        // A local archive is the operator's explicit choice: a manual rollback stays simple.
+        publish("0.0.1");
+        let archive = mkt.join("archives/seedcrust.tar.zst");
+        upgrade_target(&root, archive.to_str().expect("utf8"), false).expect("local rollback");
+    }
+
+    #[test]
+    fn unencrypted_sources_and_archives_are_refused() {
+        let temp = TempDir::new().expect("tempdir");
+        let mkt = temp.path().join("mkt");
+        let root = init_root(&temp);
+        let err = add_marketplace(&root, "plain", "http://example.invalid/mkt").expect_err("add");
+        assert!(matches!(err, MarketplaceError::InsecureSource { .. }));
+
+        // An encrypted (here: local) catalog must not point at an unencrypted archive.
+        publish_mkt(&mkt, &["seedcrust"], None, b"bin");
+        edit_catalog(&mkt, |c| {
+            c.plugins[0].archive = "http://example.invalid/seedcrust.tar.zst".to_string();
+        });
+        add_mkt(&root, "local", &mkt);
+        let insecure = InstallOptions {
+            allow_insecure: true,
+            ..InstallOptions::default()
+        };
+        for opts in [InstallOptions::default(), insecure] {
+            let err = install_target_with(&root, "seedcrust@local", false, &opts)
+                .expect_err("unsigned plain archive");
+            assert!(matches!(err, MarketplaceError::InsecureSource { .. }));
+        }
+
+        // Registered before this rule existed: neither update nor install may use it.
+        let mut reg = load_marketplaces(&root).expect("registry");
+        reg.marketplaces[0].source = "http://example.invalid/mkt".to_string();
+        save_marketplaces(&root, &reg).expect("save");
+        for err in [
+            update_marketplaces(&root, None).expect_err("update"),
+            install_target(&root, "seedcrust@local", false, true).expect_err("install"),
+        ] {
+            assert!(matches!(err, MarketplaceError::InsecureSource { .. }));
+            assert!(err.to_string().contains("remove it and add it again"));
+        }
+        assert_nothing_installed(&root, &["seedcrust"]);
     }
 
     #[test]
