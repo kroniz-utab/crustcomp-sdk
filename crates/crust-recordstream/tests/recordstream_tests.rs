@@ -452,6 +452,7 @@ async fn slinks_tls_auth_ca_dir_and_untrusted_rejection() {
     let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
         .unwrap()
         .unwrap();
+    #[allow(deprecated)]
     let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

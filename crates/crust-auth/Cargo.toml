@@ -10,8 +10,15 @@ keywords = ["authentication", "jwt", "oauth", "seismology"]
 categories = ["authentication", "science"]
 readme = "README.md"
 
-[lints]
-workspace = true
+# Copy of the workspace lints (Cargo cannot extend them), plus `deprecated`: src/ and tests
+# must stay identical to their source repo, so the rustls ring deprecation is allowed here.
+[lints.rust]
+unsafe_code = "deny"
+deprecated = "allow"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
 
 [dependencies]
 arc-swap = { workspace = true }

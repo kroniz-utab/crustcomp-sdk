@@ -583,6 +583,12 @@ fn build_root_store_from_pem(ca_pem: &[u8], label: &str) -> Result<RootCertStore
     Ok(roots)
 }
 
+// rustls deprecates the ring provider (no post-quantum); switching backend is a separate decision.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Build a `rustls::ServerConfig` from PEM-encoded certificate chain and private key bytes.
 pub fn tls_server_config_from_pem(
     cert_pem: &[u8],
@@ -591,7 +597,7 @@ pub fn tls_server_config_from_pem(
     let certs = parse_certs_pem(cert_pem, "server")?;
     let key = parse_private_key_pem(key_pem, "server")?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| IpcError::TlsConfig(err.to_string()))?
@@ -612,7 +618,7 @@ pub fn tls_server_config_mtls(
     let key = parse_private_key_pem(key_pem, "server")?;
     let client_roots = build_root_store_from_pem(client_ca_pem, "client CA")?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
             .build()
@@ -634,7 +640,7 @@ pub fn tls_server_config_mtls(
 pub fn tls_client_config_from_ca_pem(ca_pem: &[u8]) -> Result<Arc<ClientConfig>, IpcError> {
     let roots = build_root_store_from_pem(ca_pem, "CA")?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| IpcError::TlsConfig(err.to_string()))?
@@ -655,7 +661,7 @@ pub fn tls_client_config_mtls(
     let client_certs = parse_certs_pem(client_cert_pem, "client")?;
     let client_key = parse_private_key_pem(client_key_pem, "client")?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| IpcError::TlsConfig(err.to_string()))?

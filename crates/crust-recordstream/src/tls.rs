@@ -111,6 +111,8 @@ pub fn build_rustls_client_config(
         ));
     }
 
+    // ring is deprecated in rustls (no post-quantum); switching backend is a separate decision.
+    #[allow(deprecated)]
     let cfg =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
