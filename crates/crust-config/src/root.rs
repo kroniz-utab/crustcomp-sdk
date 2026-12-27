@@ -97,6 +97,9 @@ impl fmt::Display for StationId {
     }
 }
 
+/// Root of a system-wide install (`install.sh --system`), used when the caller has no own root.
+const SYSTEM_ROOT: &str = "/var/lib/crustcomp";
+
 /// Resolved `$CRUSTCOMP_ROOT` directory and its canonical layout paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrustRoot {
@@ -104,11 +107,17 @@ pub struct CrustRoot {
 }
 
 impl CrustRoot {
-    /// Resolve `$CRUSTCOMP_ROOT` from an explicit path, `CRUSTCOMP_ROOT` env var, or `$HOME/.crustcomp`.
+    /// Resolve `$CRUSTCOMP_ROOT` from an explicit path, the `CRUSTCOMP_ROOT` env var, an existing
+    /// `$HOME/.crustcomp`, an existing `/var/lib/crustcomp`, or else `$HOME/.crustcomp`.
     pub fn resolve(explicit: Option<&Path>) -> Result<Self, ConfigError> {
         let env_root = std::env::var_os("CRUSTCOMP_ROOT");
         let home = std::env::var_os("HOME");
-        Self::resolve_from(explicit, env_root.as_deref(), home.as_deref())
+        Self::resolve_from(
+            explicit,
+            env_root.as_deref(),
+            home.as_deref(),
+            Path::new(SYSTEM_ROOT),
+        )
     }
 
     /// Construct a `CrustRoot` directly from an explicit path.
@@ -124,6 +133,7 @@ impl CrustRoot {
         explicit: Option<&Path>,
         env_root: Option<&OsStr>,
         home: Option<&OsStr>,
+        system_root: &Path,
     ) -> Result<Self, ConfigError> {
         if let Some(path) = explicit {
             return Self::from_path(path);
@@ -135,14 +145,15 @@ impl CrustRoot {
                 root: PathBuf::from(val),
             });
         }
-        if let Some(val) = home
-            && !val.is_empty()
-        {
-            return Ok(Self {
-                root: PathBuf::from(val).join(".crustcomp"),
-            });
+        let home_root = home
+            .filter(|val| !val.is_empty())
+            .map(|val| Path::new(val).join(".crustcomp"));
+        if !home_root.as_deref().is_some_and(Path::is_dir) && system_root.is_dir() {
+            return Self::from_path(system_root);
         }
-        Err(ConfigError::MissingHomeDir)
+        home_root
+            .map(|root| Self { root })
+            .ok_or(ConfigError::MissingHomeDir)
     }
 
     /// Root directory path.
@@ -683,11 +694,13 @@ mod tests {
 
     #[test]
     fn resolve_precedence_and_station_id_validation() {
+        let none = Path::new("/nonexistent/system-root");
         let explicit = Path::new("/custom/root");
         let resolved = CrustRoot::resolve_from(
             Some(explicit),
             Some(OsStr::new("/env/root")),
             Some(OsStr::new("/home/user")),
+            none,
         )
         .expect("explicit root");
         assert_eq!(resolved.path(), explicit);
@@ -696,16 +709,37 @@ mod tests {
             None,
             Some(OsStr::new("/env/root")),
             Some(OsStr::new("/home/u")),
+            none,
         )
         .expect("env root");
         assert_eq!(from_env.path(), Path::new("/env/root"));
 
-        let from_home =
-            CrustRoot::resolve_from(None, Some(OsStr::new("")), Some(OsStr::new("/home/u")))
-                .expect("home fallback");
+        let from_home = CrustRoot::resolve_from(
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("/home/u")),
+            none,
+        )
+        .expect("home fallback");
         assert_eq!(from_home.path(), Path::new("/home/u/.crustcomp"));
 
-        assert!(CrustRoot::resolve_from(None, None, None).is_err());
+        assert!(CrustRoot::resolve_from(None, None, None, none).is_err());
+
+        // An existing system root is used only while the caller has no own root.
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let system = tmp.path().join("system");
+        fs::create_dir(&system).expect("system root");
+        let home = tmp.path().join("home");
+        let lookup = |home: Option<&Path>| {
+            CrustRoot::resolve_from(None, None, home.map(Path::as_os_str), &system)
+                .expect("root")
+                .path()
+                .to_path_buf()
+        };
+        assert_eq!(lookup(Some(&home)), system);
+        assert_eq!(lookup(None), system);
+        fs::create_dir_all(home.join(".crustcomp")).expect("own root");
+        assert_eq!(lookup(Some(&home)), home.join(".crustcomp"));
 
         let sta = StationId::parse("IU.ANMO").expect("valid station");
         assert_eq!(sta.file_stem(), "IU_ANMO");

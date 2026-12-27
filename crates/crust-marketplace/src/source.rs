@@ -50,6 +50,46 @@ pub fn classify_source(raw: &str) -> Result<MarketplaceKind, MarketplaceError> {
     Ok(MarketplaceKind::Directory)
 }
 
+/// Refuse an unencrypted `url` unless it stays on this host, or `allow_insecure` is set for a
+/// Marketplace whose archives are `signed`.
+pub(crate) fn ensure_encrypted(
+    url: &str,
+    allow_insecure: bool,
+    signed: bool,
+) -> Result<(), MarketplaceError> {
+    if !is_unencrypted_remote(url) || (allow_insecure && signed) {
+        return Ok(());
+    }
+    Err(MarketplaceError::InsecureSource {
+        origin: url.to_string(),
+    })
+}
+
+fn is_unencrypted_remote(raw: &str) -> bool {
+    let url = raw.trim().to_ascii_lowercase();
+    let url = url.strip_prefix("git+").unwrap_or(&url).trim();
+    let Some(rest) = ["http://", "git://", "ftp://"]
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo and backslashes are read differently by different URL parsers: never exempt them.
+    if authority.contains(['@', '\\']) {
+        return true;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    !loopback
+}
+
 fn normalize_git_url(raw: &str) -> Result<&str, MarketplaceError> {
     let trimmed = raw.trim();
     let git_url = trimmed.strip_prefix("git+").unwrap_or(trimmed).trim();
@@ -95,13 +135,17 @@ pub fn cached_catalog_path(root: &CrustRoot, name: &str) -> PathBuf {
 ///
 /// With `pinned_public_key`, a catalog whose `public_key` differs or is missing is rejected
 /// before the cache is touched, so a compromised source cannot re-sign archives with its own key.
+/// An unencrypted `source` is refused before any network access, or, with `allow_insecure`, when
+/// the catalog turns out to be unsigned.
 pub fn sync_marketplace_catalog(
     root: &CrustRoot,
     name: &str,
     source: &str,
     kind: MarketplaceKind,
     pinned_public_key: Option<&str>,
+    allow_insecure: bool,
 ) -> Result<MarketplaceCatalog, MarketplaceError> {
+    ensure_encrypted(source, allow_insecure, true)?;
     let cache_dir = marketplace_cache_dir(root, name);
     fs::create_dir_all(&cache_dir).map_err(|source_err| MarketplaceError::Io {
         path: cache_dir.clone(),
@@ -140,6 +184,12 @@ pub fn sync_marketplace_catalog(
             MarketplaceCatalog::from_toml_str(&src_toml, &raw)?
         }
     };
+
+    ensure_encrypted(
+        source,
+        allow_insecure,
+        catalog.marketplace.public_key.is_some(),
+    )?;
 
     if let Some(key) = &catalog.marketplace.public_key
         && !(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -377,11 +427,21 @@ fn fetch_http_bytes_with_limit(url: &str, max_bytes: u64) -> Result<Vec<u8>, Mar
     body_res
 }
 
+/// Keep Git from following a redirect of an encrypted source to plain http.
+fn git_transport_args(git_url: &str) -> &'static [&'static str] {
+    if git_url.to_ascii_lowercase().starts_with("https://") {
+        &["-c", "protocol.http.allow=never"]
+    } else {
+        &[]
+    }
+}
+
 fn sync_git_repo(git_url: &str, repo_dir: &Path) -> Result<(), MarketplaceError> {
     validate_git_url(git_url)?;
     if repo_dir.join(".git").exists() {
         let output = Command::new("git")
-            .args(["-C"])
+            .args(git_transport_args(git_url))
+            .arg("-C")
             .arg(repo_dir)
             .args(["pull", "--ff-only", "-q"])
             .output()
@@ -410,6 +470,7 @@ fn sync_git_repo(git_url: &str, repo_dir: &Path) -> Result<(), MarketplaceError>
         })?;
     }
     let output = Command::new("git")
+        .args(git_transport_args(git_url))
         .args(["clone", "--depth", "1", "-q", "--", git_url])
         .arg(repo_dir)
         .output()
@@ -446,6 +507,41 @@ pub(crate) fn write_file_atomic(dest: &Path, contents: &[u8]) -> Result<(), Mark
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn only_loopback_or_signed_opt_in_may_be_unencrypted() {
+        for bad in [
+            "http://example.com/mkt",
+            "HTTP://example.com",
+            "git://example.com/mkt.git",
+            "git+http://example.com/mkt.git",
+            "ftp://example.com/mkt.git",
+            "http://localhost.example.com",
+            "http://127.0.0.1@example.com",
+            "http://example.com\\@127.0.0.1",
+            "http://192.168.1.10:8000",
+            "http://[2001:db8::1]:80",
+        ] {
+            assert!(ensure_encrypted(bad, false, true).is_err(), "{bad}");
+            assert!(
+                ensure_encrypted(bad, true, false).is_err(),
+                "{bad} unsigned"
+            );
+            assert!(ensure_encrypted(bad, true, true).is_ok(), "{bad} opt-in");
+        }
+        for good in [
+            "https://example.com",
+            "git+https://example.com/mkt.git",
+            "ssh://git@example.com/mkt.git",
+            "http://127.0.0.1:8080/x",
+            "http://localhost",
+            "http://[::1]:9000",
+            "/srv/mkt",
+            "file:///srv/mkt",
+        ] {
+            assert!(ensure_encrypted(good, false, false).is_ok(), "{good}");
+        }
+    }
 
     #[test]
     fn rejects_flag_injected_git_urls() {
@@ -556,6 +652,7 @@ mod tests {
             &dir_mkt.source,
             MarketplaceKind::Directory,
             None,
+            false,
         )
         .expect_err("reject marketplace.toml symlink escape");
         assert!(matches!(err, MarketplaceError::FetchFailed { .. }));

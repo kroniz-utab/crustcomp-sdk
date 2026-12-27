@@ -58,6 +58,16 @@ pub fn validate_plugin_name(value: &str) -> Result<(), MarketplaceError> {
     Ok(())
 }
 
+/// Validate that a Plugin version is SemVer, so an upgrade can be told from a downgrade.
+pub fn validate_plugin_version(value: &str) -> Result<(), MarketplaceError> {
+    semver::Version::parse(value)
+        .map(|_| ())
+        .map_err(|_| MarketplaceError::InvalidIdentifier {
+            kind: "plugin version (expected SemVer such as 0.1.4 or 0.1.4-nightly.2)",
+            value: value.to_string(),
+        })
+}
+
 /// Validate a relative path inside an archive or Marketplace directory without traversal.
 pub fn validate_relative_path(kind: &'static str, raw: &str) -> Result<PathBuf, MarketplaceError> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {

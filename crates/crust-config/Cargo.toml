@@ -1,7 +1,7 @@
 [package]
 name = "crust-config"
 description = "Layered TOML/env configuration loader for CrustComP plugins and hosts"
-version.workspace = true
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

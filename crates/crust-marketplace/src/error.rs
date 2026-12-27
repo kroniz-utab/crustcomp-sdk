@@ -213,6 +213,32 @@ pub enum MarketplaceError {
         entrypoint: String,
     },
 
+    /// Source or archive URL is not encrypted, and no exception applies.
+    #[error(
+        "'{origin}' is not encrypted; use https:// or ssh:// (for a registered marketplace: remove it \
+         and add it again). A signed marketplace may be used with --allow-insecure"
+    )]
+    InsecureSource {
+        /// Offending source or archive URL.
+        origin: String,
+    },
+
+    /// Offered version is lower than the installed one, or the two cannot be compared.
+    #[error(
+        "refusing to replace '{plugin}' {} with {}: not a newer version; \
+         pass --allow-downgrade to do it anyway",
+        crate::manifest::escape_control(.installed),
+        crate::manifest::escape_control(.offered)
+    )]
+    DowngradeRefused {
+        /// Plugin name.
+        plugin: String,
+        /// Installed version.
+        installed: String,
+        /// Version in the Marketplace catalog.
+        offered: String,
+    },
+
     /// Failed to fetch catalog or archive from local path, HTTP(S), or Git source.
     #[error("failed to fetch from '{origin}': {reason}")]
     FetchFailed {
