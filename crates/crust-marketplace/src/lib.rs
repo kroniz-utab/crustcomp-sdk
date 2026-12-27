@@ -22,11 +22,12 @@ pub use manifest::{
     CatalogPluginEntry, InstalledPluginRecord, InstalledRegistry, MarketplaceCatalog,
     MarketplaceKind, MarketplaceMeta, PluginManifest, RegisteredMarketplace,
     RegisteredMarketplaces, escape_control, validate_identifier, validate_plugin_name,
-    validate_relative_path,
+    validate_plugin_version, validate_relative_path,
 };
 pub use store::{
-    InstalledPluginSummary, PluginSearchHit, add_marketplace, install_target,
-    installed_registry_path, list_installed_plugins, list_marketplaces, load_installed_registry,
-    load_marketplaces, marketplaces_registry_path, remove_marketplace, remove_plugin,
-    search_plugins, update_marketplaces, upgrade_target,
+    InstallOptions, InstalledPluginSummary, PluginSearchHit, add_marketplace, add_marketplace_with,
+    install_target, install_target_with, installed_registry_path, list_installed_plugins,
+    list_marketplaces, load_installed_registry, load_marketplaces, marketplaces_registry_path,
+    remove_marketplace, remove_plugin, search_plugins, update_marketplaces,
+    update_marketplaces_with, upgrade_target, upgrade_target_with,
 };

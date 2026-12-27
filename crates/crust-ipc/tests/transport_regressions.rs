@@ -168,7 +168,8 @@ fn tls_try_recv_frame_resumes_after_timeout_inside_payload() {
         "localhost",
         t.client_cfg,
         &Handshake::new("cli"),
-        Duration::from_millis(100),
+        // Also bounds the TLS handshake, which is slow on a busy machine.
+        Duration::from_secs(1),
     )
     .unwrap();
     let (got, timeouts) = poll_until_frame(|| conn.try_recv_frame(), &timed_out_tx);

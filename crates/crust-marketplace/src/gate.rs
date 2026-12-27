@@ -19,17 +19,13 @@ pub const TARGET_OS: &str = "linux";
 pub const TARGET_ARCH: &str = "x86_64";
 
 /// Verify SHA-256 digest and optional Ed25519 signature for an archive fetched from a Marketplace.
-///
-/// Setting `force` to `true` skips SHA-256 and Ed25519 signature verification; never pass
-/// `force = true` for archives or Marketplaces from an untrusted or possibly compromised source.
 pub fn verify_catalog_archive_integrity(
     catalog: &MarketplaceCatalog,
     entry: &CatalogPluginEntry,
     archive_bytes: &[u8],
-    force: bool,
 ) -> Result<String, MarketplaceError> {
     let actual_sha = sha256_hex(archive_bytes);
-    if !actual_sha.eq_ignore_ascii_case(&entry.sha256) && !force {
+    if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
         return Err(MarketplaceError::ChecksumMismatch {
             plugin: entry.name.clone(),
             expected: entry.sha256.clone(),
@@ -39,23 +35,17 @@ pub fn verify_catalog_archive_integrity(
 
     match (&catalog.marketplace.public_key, &entry.signature) {
         (Some(pub_hex), Some(sig_hex)) => {
-            if !force {
-                verify_ed25519_hex(&entry.name, pub_hex, archive_bytes, sig_hex)?;
-            }
+            verify_ed25519_hex(&entry.name, pub_hex, archive_bytes, sig_hex)?;
         }
         (Some(_), None) => {
-            if !force {
-                return Err(MarketplaceError::SignatureMissing {
-                    plugin: entry.name.clone(),
-                });
-            }
+            return Err(MarketplaceError::SignatureMissing {
+                plugin: entry.name.clone(),
+            });
         }
         (None, Some(_)) => {
-            if !force {
-                return Err(MarketplaceError::PublicKeyMissing {
-                    plugin: entry.name.clone(),
-                });
-            }
+            return Err(MarketplaceError::PublicKeyMissing {
+                plugin: entry.name.clone(),
+            });
         }
         (None, None) => {}
     }
@@ -64,17 +54,10 @@ pub fn verify_catalog_archive_integrity(
 }
 
 /// Verify that a catalog entry matches the `plugin.toml` extracted from its archive.
-///
-/// Setting `force` to `true` skips catalog-to-manifest name and version verification; never pass
-/// `force = true` for untrusted or possibly compromised sources.
 pub fn verify_catalog_matches_manifest(
     entry: &CatalogPluginEntry,
     manifest: &PluginManifest,
-    force: bool,
 ) -> Result<(), MarketplaceError> {
-    if force {
-        return Ok(());
-    }
     if entry.name != manifest.name {
         return Err(MarketplaceError::ManifestMismatch {
             field: "name",

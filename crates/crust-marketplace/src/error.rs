@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors produced by Marketplace catalog operations, compatibility gating, and Plugin installation.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MarketplaceError {
     /// An identifier (Marketplace, Plugin, Bundle, or path segment) failed validation.
     #[error("invalid {kind} identifier '{}'", crate::manifest::escape_control(.value))]
@@ -211,6 +212,33 @@ pub enum MarketplaceError {
         plugin: String,
         /// Relative entrypoint path.
         entrypoint: String,
+    },
+
+    /// Source or archive URL is not encrypted, and no exception applies.
+    #[error(
+        "'{}' is not encrypted; use https:// or ssh:// (for a registered marketplace: remove it \
+         and add it again). A signed marketplace may be used with --allow-insecure",
+        crate::manifest::escape_control(.origin)
+    )]
+    InsecureSource {
+        /// Offending source or archive URL.
+        origin: String,
+    },
+
+    /// Offered version is lower than the installed one, or the two cannot be compared.
+    #[error(
+        "refusing to replace '{plugin}' {} with {}: not a newer version; \
+         pass --allow-downgrade to do it anyway",
+        crate::manifest::escape_control(.installed),
+        crate::manifest::escape_control(.offered)
+    )]
+    DowngradeRefused {
+        /// Plugin name.
+        plugin: String,
+        /// Installed version.
+        installed: String,
+        /// Version in the Marketplace catalog.
+        offered: String,
     },
 
     /// Failed to fetch catalog or archive from local path, HTTP(S), or Git source.
