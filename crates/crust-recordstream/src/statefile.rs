@@ -251,6 +251,9 @@ impl StateFile {
     }
 
     /// Persist atomically via `<path>.tmp` -> `write` -> `flush` -> `fsync` -> `rename`.
+    ///
+    /// Blocks until the file is on disk. Two writes to the same path must not run at once: they
+    /// share one `.tmp` file.
     pub fn write_atomic(
         &self,
         path: impl AsRef<Path>,
