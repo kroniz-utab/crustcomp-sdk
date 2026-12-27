@@ -17,7 +17,7 @@ Each crate has its own version. Entries are grouped by release date.
 
 ### Breaking changes
 
-**All crates:** the minimum Rust version is 1.88. The 1.85 declared before never worked.
+**All crates in the table:** the minimum Rust version is 1.88. The 1.85 declared before never worked.
 
 **`crust-auth`** now rejects:
 
@@ -33,7 +33,8 @@ Verify a Digest header once per request. When you rebuild an `Authenticator` on 
 - Unencrypted sources and archive URLs are refused, also for Marketplaces that are already registered. Loopback addresses are exempt, and so is a signed Marketplace with `allow_insecure`.
 - `force` no longer skips the SHA-256, signature and catalog-to-manifest checks of a Marketplace archive. It still overwrites an existing install and skips the compatibility checks.
 - Installing or upgrading from a Marketplace to a lower version, or one that cannot be compared, is refused without `allow_downgrade`. Local archives are exempt.
-- `MarketplaceError` has two new variants, `InsecureSource` and `DowngradeRefused`.
+- `verify_catalog_archive_integrity` and `verify_catalog_matches_manifest` no longer take `force`.
+- `MarketplaceError` has two new variants, `InsecureSource` and `DowngradeRefused`, and is now `#[non_exhaustive]`: a `match` on it needs a wildcard arm.
 
 ### Added
 

@@ -68,6 +68,15 @@ pub(crate) fn ensure_encrypted(
 fn is_unencrypted_remote(raw: &str) -> bool {
     let url = raw.trim().to_ascii_lowercase();
     let url = url.strip_prefix("git+").unwrap_or(&url).trim();
+    // `<helper>::<address>` makes Git run any transport, whatever the scheme says.
+    if url.split_once("::").is_some_and(|(helper, _)| {
+        !helper.is_empty()
+            && helper
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-._".contains(&b))
+    }) {
+        return true;
+    }
     let Some(rest) = ["http://", "git://", "ftp://"]
         .iter()
         .find_map(|scheme| url.strip_prefix(scheme))
@@ -439,11 +448,15 @@ fn git_transport_args(git_url: &str) -> &'static [&'static str] {
 fn sync_git_repo(git_url: &str, repo_dir: &Path) -> Result<(), MarketplaceError> {
     validate_git_url(git_url)?;
     if repo_dir.join(".git").exists() {
+        // Pull from the URL that was checked, not from whatever origin the cached clone has.
+        // `-C` changes the directory, so a local path has to be absolute.
+        let remote = fs::canonicalize(git_url).unwrap_or_else(|_| PathBuf::from(git_url));
         let output = Command::new("git")
             .args(git_transport_args(git_url))
             .arg("-C")
             .arg(repo_dir)
-            .args(["pull", "--ff-only", "-q"])
+            .args(["pull", "--ff-only", "-q", "--"])
+            .arg(&remote)
             .output()
             .map_err(|err| MarketplaceError::FetchFailed {
                 origin: git_url.to_string(),
@@ -521,6 +534,8 @@ mod tests {
             "http://example.com\\@127.0.0.1",
             "http://192.168.1.10:8000",
             "http://[2001:db8::1]:80",
+            "git+http::http://example.com/mkt.git",
+            "git+https::http://example.com/mkt.git",
         ] {
             assert!(ensure_encrypted(bad, false, true).is_err(), "{bad}");
             assert!(
@@ -541,6 +556,35 @@ mod tests {
         ] {
             assert!(ensure_encrypted(good, false, false).is_ok(), "{good}");
         }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn git_sync_pulls_from_the_given_url_not_the_cloned_origin() {
+        let temp = TempDir::new().expect("tempdir");
+        let (old, new) = (temp.path().join("old"), temp.path().join("new"));
+        fs::create_dir(&old).expect("mkdir");
+        git(&old, &["init", "-q"]);
+        git(&old, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(temp.path(), &["clone", "-q", "old", "new"]);
+        fs::write(new.join("only-in-new"), "x").expect("write");
+        git(&new, &["add", "."]);
+        git(&new, &["commit", "-q", "-m", "two"]);
+
+        let dest = temp.path().join("cache");
+        sync_git_repo(&old.to_string_lossy(), &dest).expect("clone");
+        sync_git_repo(&new.to_string_lossy(), &dest).expect("pull");
+        assert!(dest.join("only-in-new").exists());
     }
 
     #[test]

@@ -134,6 +134,8 @@ pub fn add_marketplace_with(
     }
 
     let kind = classify_source(source)?;
+    // A failed add may have left a clone of another source behind.
+    remove_marketplace_cache(root, name)?;
     let catalog = sync_marketplace_catalog(root, name, source, kind, None, allow_insecure)?;
     let entry = RegisteredMarketplace {
         name: name.to_string(),
@@ -255,7 +257,10 @@ pub fn remove_marketplace(root: &CrustRoot, name: &str) -> Result<(), Marketplac
         return Err(MarketplaceError::MarketplaceNotFound(name.to_string()));
     }
     save_marketplaces(root, &reg)?;
+    remove_marketplace_cache(root, name)
+}
 
+fn remove_marketplace_cache(root: &CrustRoot, name: &str) -> Result<(), MarketplaceError> {
     let cache_dir = marketplace_cache_dir(root, name);
     if cache_dir.exists() {
         fs::remove_dir_all(&cache_dir).map_err(|source| MarketplaceError::Io {
@@ -479,7 +484,7 @@ fn stage_marketplace_plugin(
     ensure_encrypted(&mkt.source, opts.allow_insecure, signed)?;
     ensure_encrypted(&entry.archive, opts.allow_insecure, signed)?;
     let archive_bytes = fetch_archive_bytes(root, mkt, &entry.archive)?;
-    let verified_sha = verify_catalog_archive_integrity(catalog, entry, &archive_bytes, false)?;
+    let verified_sha = verify_catalog_archive_integrity(catalog, entry, &archive_bytes)?;
 
     let plugins_dir = root.plugins_dir();
     fs::create_dir_all(&plugins_dir).map_err(|source| MarketplaceError::Io {
@@ -495,7 +500,7 @@ fn stage_marketplace_plugin(
         })?;
 
     let manifest = extract_plugin_archive(&archive_bytes, staged_dir.path())?;
-    verify_catalog_matches_manifest(entry, &manifest, false)?;
+    verify_catalog_matches_manifest(entry, &manifest)?;
     verify_manifest_compatibility(&manifest, installed_names, planned_names, opts.force)?;
 
     let record = InstalledPluginRecord {
@@ -1552,6 +1557,25 @@ mod tests {
         publish("0.0.1");
         let archive = mkt.join("archives/seedcrust.tar.zst");
         upgrade_target(&root, archive.to_str().expect("utf8"), false).expect("local rollback");
+    }
+
+    #[test]
+    fn add_discards_the_cache_of_an_earlier_failed_add() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(temp.path().join("root")).expect("root");
+        crust_config::init_root(&root).expect("init root");
+        let source = temp.path().join("mkt");
+        fs::create_dir(&source).expect("mkdir");
+        fs::write(
+            source.join("marketplace.toml"),
+            "[marketplace]\nname = \"lab\"\n",
+        )
+        .expect("catalog");
+        let leftover = marketplace_cache_dir(&root, "lab").join("repo/.git");
+        fs::create_dir_all(&leftover).expect("leftover");
+
+        add_marketplace(&root, "lab", &source.to_string_lossy()).expect("add");
+        assert!(!leftover.exists());
     }
 
     #[test]
