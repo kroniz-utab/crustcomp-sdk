@@ -673,12 +673,9 @@ impl RecordStream {
         &self.rejected_stations
     }
 
-    /// Export current per-stream progress as a [`StateFile`] and write it atomically to `path`.
-    pub fn save_state(
-        &self,
-        path: impl AsRef<Path>,
-        format: StateFileFormat,
-    ) -> Result<(), RecordStreamError> {
+    /// Current per-stream progress, wildcard entries and ring epoch, without touching the disk.
+    /// Use it to write the [`StateFile`] on another thread.
+    pub fn state_file(&self) -> StateFile {
         let mut entries = self.wildcard_state_entries();
         for prog in self.stream_progress() {
             entries.push(StateEntry {
@@ -689,7 +686,19 @@ impl RecordStream {
         }
         let mut state = StateFile::new(entries);
         state.ring_epoch = self.ring_epoch.clone();
-        state.write_atomic(path, format)
+        state
+    }
+
+    /// Export current per-stream progress as a [`StateFile`] and write it atomically to `path`.
+    ///
+    /// Blocks until the file is on disk. Two writes to the same path must not run at once: they
+    /// share one `.tmp` file.
+    pub fn save_state(
+        &self,
+        path: impl AsRef<Path>,
+        format: StateFileFormat,
+    ) -> Result<(), RecordStreamError> {
+        self.state_file().write_atomic(path, format)
     }
 
     /// Apply previously recovered [`StateFile`] checkpoints to the stream configurations.
