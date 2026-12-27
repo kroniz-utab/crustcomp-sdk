@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -402,6 +402,8 @@ pub struct RecordStream {
     ring_epoch: Option<String>,
     /// Stations refused by the latest connection, so reconnects only log changes.
     rejected_stations: Vec<String>,
+    /// The "credentials are not sent on v3" warning was logged.
+    v3_auth_warned: Arc<AtomicBool>,
 }
 
 impl RecordStream {
@@ -421,6 +423,19 @@ impl RecordStream {
             .filter(|&seq| seq != SL_UNSET_SEQUENCE && seq != SL_ALL_DATA_SEQUENCE)
             .max();
         let session = ClientSession::new(hs);
+
+        let v3_auth_warned = Arc::new(AtomicBool::new(false));
+        if let StreamEndpoint::SeedLink(ep) | StreamEndpoint::Auto { remote: ep, .. } =
+            &config.endpoint
+        {
+            warn_pinned_v3_auth(&v3_auth_warned, ep);
+        }
+        if let StreamEndpoint::Shm {
+            backfill: Some(ep), ..
+        } = &config.endpoint
+        {
+            warn_pinned_v3_auth(&v3_auth_warned, ep);
+        }
 
         match &config.endpoint {
             StreamEndpoint::Shm { path, backfill } => {
@@ -448,6 +463,7 @@ impl RecordStream {
                     backfill_events: 0,
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
+                    v3_auth_warned,
                 })
             }
             StreamEndpoint::Auto { shm_path, remote } => {
@@ -478,6 +494,7 @@ impl RecordStream {
                         backfill_events: 0,
                         ring_epoch: None,
                         rejected_stations: Vec::new(),
+                        v3_auth_warned,
                     });
                 }
 
@@ -505,6 +522,7 @@ impl RecordStream {
                     backfill_events: 0,
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
+                    v3_auth_warned,
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -528,6 +546,7 @@ impl RecordStream {
                     backfill_events: 0,
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
+                    v3_auth_warned,
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -538,6 +557,19 @@ impl RecordStream {
     /// Open a SeedLink connection strictly for `INFO` queries without negotiating station
     /// streams (`STATION`/`SELECT`/`DATA`/`FETCH`/`END`/`BATCH`).
     pub async fn connect_info_only(config: RecordStreamConfig) -> Result<Self, RecordStreamError> {
+        let warned = Arc::new(AtomicBool::new(false));
+        if let StreamEndpoint::SeedLink(ep) | StreamEndpoint::Auto { remote: ep, .. } =
+            &config.endpoint
+        {
+            warn_pinned_v3_auth(&warned, ep);
+        }
+        Self::connect_info_only_with(config, warned).await
+    }
+
+    async fn connect_info_only_with(
+        config: RecordStreamConfig,
+        v3_auth_warned: Arc<AtomicBool>,
+    ) -> Result<Self, RecordStreamError> {
         let endpoint = match &config.endpoint {
             StreamEndpoint::SeedLink(ep) => ep.clone(),
             StreamEndpoint::Auto { remote, .. } => remote.clone(),
@@ -559,7 +591,13 @@ impl RecordStream {
 
         let backoff = config.backoff;
         let mut session = ClientSession::new(hs);
-        let conn = connect_and_negotiate(&endpoint, &session.handshake, config.io_timeout).await?;
+        let conn = connect_and_negotiate(
+            &endpoint,
+            &session.handshake,
+            config.io_timeout,
+            &v3_auth_warned,
+        )
+        .await?;
         session.protocol = Some(conn.protocol);
 
         Ok(Self {
@@ -580,6 +618,7 @@ impl RecordStream {
             backfill_events: 0,
             ring_epoch: None,
             rejected_stations: Vec::new(),
+            v3_auth_warned,
         })
     }
 
@@ -1274,7 +1313,10 @@ impl RecordStream {
                     let hs = self.build_backfill_handshake(&endpoint);
                     if let TransportState::Shm(shm) = &mut self.transport {
                         shm.backfill.connecting = Some(Box::pin(connect_and_negotiate_owned(
-                            endpoint, hs, io_timeout,
+                            endpoint,
+                            hs,
+                            io_timeout,
+                            Arc::clone(&self.v3_auth_warned),
                         )));
                     }
                     true
@@ -1597,7 +1639,10 @@ impl RecordStream {
                 let endpoint = sl.endpoint.clone();
                 let hs = self.session.handshake.clone();
                 sl.connecting = Some(Box::pin(connect_and_negotiate_owned(
-                    endpoint, hs, io_timeout,
+                    endpoint,
+                    hs,
+                    io_timeout,
+                    Arc::clone(&self.v3_auth_warned),
                 )));
             }
 
@@ -2066,14 +2111,36 @@ async fn flush_pending_write(conn: &mut ActiveSeedLinkConn) -> Result<(), Record
     }
 }
 
+fn warn_pinned_v3_auth(warned: &AtomicBool, endpoint: &SeedLinkEndpoint) {
+    if endpoint.protocol == ProtocolPreference::PinV3 {
+        warn_v3_auth(warned, endpoint, ProtocolVersion::V3_1);
+    }
+}
+
+/// Credentials are only sent with `AUTH`, which v3 does not have: say so, once per stream.
+fn warn_v3_auth(warned: &AtomicBool, endpoint: &SeedLinkEndpoint, protocol: ProtocolVersion) {
+    if endpoint.auth.is_none()
+        || protocol != ProtocolVersion::V3_1
+        || warned.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    warn!(
+        host = %endpoint.host,
+        port = endpoint.port,
+        "credentials are not sent on SeedLink v3; connecting anonymously"
+    );
+}
+
 async fn connect_and_negotiate_owned(
     endpoint: SeedLinkEndpoint,
     mut hs: ClientHandshake,
     io_timeout: Duration,
+    v3_auth_warned: Arc<AtomicBool>,
 ) -> Result<ActiveSeedLinkConn, RecordStreamError> {
     let mut rejected = Vec::new();
     loop {
-        let mut conn = connect_and_negotiate(&endpoint, &hs, io_timeout).await?;
+        let mut conn = connect_and_negotiate(&endpoint, &hs, io_timeout, &v3_auth_warned).await?;
         // v3 skips a refused station in place; only v4 has to start over.
         if conn.protocol == ProtocolVersion::V3_1 || conn.rejected.is_empty() {
             conn.rejected.append(&mut rejected);
@@ -2187,6 +2254,7 @@ async fn connect_and_negotiate(
     endpoint: &SeedLinkEndpoint,
     hs: &ClientHandshake,
     io_timeout: Duration,
+    v3_auth_warned: &AtomicBool,
 ) -> Result<ActiveSeedLinkConn, RecordStreamError> {
     let addr = endpoint.socket_addr_str();
     let tcp = timeout(io_timeout, TcpStream::connect(&addr))
@@ -2236,6 +2304,7 @@ async fn connect_and_negotiate(
             RecordStreamError::Protocol(e)
         }
     })?;
+    warn_v3_auth(v3_auth_warned, endpoint, proto);
 
     // 2. SLPROTO / CAPABILITIES / USERAGENT / AUTH / BATCH
     let mut batch_active = false;
@@ -2591,7 +2660,11 @@ async fn fetch_ring_epoch(
     let mut cfg = config.clone();
     cfg.endpoint = StreamEndpoint::SeedLink(endpoint);
     tokio::time::timeout(limit, async {
-        let mut probe = RecordStream::connect_info_only(cfg).await.map_err(drop)?;
+        // Already "warned": the stream that owns the probe warns for itself.
+        let warned = Arc::new(AtomicBool::new(true));
+        let mut probe = RecordStream::connect_info_only_with(cfg, warned)
+            .await
+            .map_err(drop)?;
         let body = probe.request_info(InfoLevel::Id).await.map_err(drop)?;
         Ok(parse_ring_epoch(&body))
     })
