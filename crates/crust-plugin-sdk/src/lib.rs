@@ -283,6 +283,15 @@ pub trait PluginHooks: Send {
 
     /// Invoked right before socket cleanup on shutdown.
     fn on_shutdown(&mut self) {}
+
+    /// Why the running Plugin is degraded, or `None` when it is healthy. Reported by `Health`
+    /// and `Status` as status `"degraded"` with this message.
+    ///
+    /// It is called on the control loop: return at once and only read state that is already
+    /// known. The reply stays `ok: true`, because the Supervisor uses `ok` as its health flag.
+    fn degraded(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Default no-op [`PluginHooks`] implementation.
@@ -854,10 +863,17 @@ impl PluginRuntime {
     fn dispatch(&mut self, req: ControlRequest) -> ControlResponse {
         match req {
             ControlRequest::Ping => self.build_lightweight_response(true, "pong", None),
-            ControlRequest::Health => self.build_lightweight_response(true, "healthy", None),
-            ControlRequest::Status
-            | ControlRequest::InventoryStats
-            | ControlRequest::VisibleStations => self.build_response(true, "healthy", None),
+            ControlRequest::Health => {
+                let (status, message) = self.health_status();
+                self.build_lightweight_response(true, status, message)
+            }
+            ControlRequest::Status => {
+                let (status, message) = self.health_status();
+                self.build_response(true, status, message)
+            }
+            ControlRequest::InventoryStats | ControlRequest::VisibleStations => {
+                self.build_response(true, "healthy", None)
+            }
             ControlRequest::Reload => match self.ctx.candidate_reload() {
                 Ok(candidate) => match self.hooks.on_reload(&candidate) {
                     Ok(()) => {
@@ -966,6 +982,13 @@ impl PluginRuntime {
                 self.request_shutdown();
                 self.build_response(true, "stopping", None)
             }
+        }
+    }
+
+    fn health_status(&self) -> (&'static str, Option<String>) {
+        match self.hooks.degraded() {
+            Some(reason) => ("degraded", Some(reason)),
+            None => ("healthy", None),
         }
     }
 
@@ -1170,6 +1193,58 @@ mod tests {
         while runtime.step_once().expect("step") {}
         client.join().expect("client join");
         assert!(!root.var_run_dir().join("demo.sock").exists());
+    }
+
+    /// `Health`, `Status` and `InventoryStats` replies of a runtime with `hooks`.
+    fn health_replies(hooks: Box<dyn PluginHooks>) -> Vec<ControlResponse> {
+        let dir = TempDir::new().expect("tempdir");
+        let root = CrustRoot::from_path(dir.path()).expect("root");
+        init_root(&root).expect("init root");
+        let ctx = PluginContext::load_with_root(root, "demo").expect("load ctx");
+        let sock_path = ctx.socket_path();
+        let mut runtime = PluginRuntime::with_hooks(ctx, hooks).expect("runtime");
+        runtime.bind().expect("bind");
+
+        let client = thread::spawn(move || {
+            let replies = [
+                ControlRequest::Health,
+                ControlRequest::Status,
+                ControlRequest::InventoryStats,
+            ]
+            .map(|req| send_control_request(&sock_path, "cli", &req).expect("request"));
+            send_control_request(&sock_path, "cli", &ControlRequest::Shutdown).expect("shutdown");
+            replies.to_vec()
+        });
+        while runtime.step_once().expect("step") {}
+        client.join().expect("client")
+    }
+
+    #[test]
+    fn a_plugin_without_the_degraded_hook_is_healthy() {
+        for reply in health_replies(Box::new(DefaultPluginHooks)) {
+            assert!(reply.ok);
+            assert_eq!(reply.status, "healthy");
+            assert_eq!(reply.message, None);
+        }
+    }
+
+    #[test]
+    fn a_degraded_plugin_says_so_in_health_and_status_and_stays_ok() {
+        struct Degraded;
+        impl PluginHooks for Degraded {
+            fn degraded(&self) -> Option<String> {
+                Some("upstream is quiet".into())
+            }
+        }
+
+        let replies = health_replies(Box::new(Degraded));
+        for reply in &replies[..2] {
+            assert!(reply.ok);
+            assert_eq!(reply.status, "degraded");
+            assert_eq!(reply.message.as_deref(), Some("upstream is quiet"));
+        }
+        assert_eq!(replies[2].status, "healthy");
+        assert_eq!(replies[2].message, None);
     }
 
     #[test]
