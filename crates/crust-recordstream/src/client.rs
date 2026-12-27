@@ -7,11 +7,11 @@ use std::time::Duration;
 use crust_ipc::{ReadOutcome, ShmRingReader};
 use crust_mseed::{SourceId, parse_header};
 use crust_slink_proto::{
-    ClientHandshake, ClientSession, Command, HelloResponse, InfoLevel, PAYLOAD_FMT_JSON,
-    PAYLOAD_FMT_MSEED2, PAYLOAD_FMT_MSEED3, PAYLOAD_SUB_JSON_ERROR, PAYLOAD_SUB_JSON_INFO,
-    ProtoError, ProtocolVersion, SL_ALL_DATA_SEQUENCE, SL_HEAD_SIZE_V4, SL_MAX_PAYLOAD_LEN_V4,
-    SL_UNSET_SEQUENCE, ServerReply, StreamConfig, StreamProgress, StreamSelector, V3Frame, V4Frame,
-    extract_v3_info_xml, glob_match, selectors_match,
+    AuthCredentials, ClientHandshake, ClientSession, Command, HelloResponse, InfoLevel,
+    PAYLOAD_FMT_JSON, PAYLOAD_FMT_MSEED2, PAYLOAD_FMT_MSEED3, PAYLOAD_SUB_JSON_ERROR,
+    PAYLOAD_SUB_JSON_INFO, ProtoError, ProtocolVersion, SL_ALL_DATA_SEQUENCE, SL_HEAD_SIZE_V4,
+    SL_MAX_PAYLOAD_LEN_V4, SL_UNSET_SEQUENCE, ServerReply, StreamConfig, StreamProgress,
+    StreamSelector, V3Frame, V4Frame, extract_v3_info_xml, glob_match, selectors_match,
 };
 
 const MAX_CRLF_LINE_BYTES: usize = 4 * 1024;
@@ -33,6 +33,7 @@ use crate::backoff::{BackoffPolicy, BackoffState};
 use crate::envelope::WaveformEnvelope;
 use crate::error::RecordStreamError;
 use crate::statefile::{StateEntry, StateFile, StateFileFormat};
+use crate::status::{ConnectionStatus, redact};
 use crate::tls::build_rustls_client_config;
 use crate::uri::{ProtocolPreference, SeedLinkEndpoint, StreamEndpoint};
 
@@ -404,11 +405,15 @@ pub struct RecordStream {
     rejected_stations: Vec<String>,
     /// The "credentials are not sent on v3" warning was logged.
     v3_auth_warned: Arc<AtomicBool>,
+    status: ConnectionStatus,
 }
 
 impl RecordStream {
     /// Open a [`RecordStream`], resolving `auto` mode (local `shm://` if present, otherwise remote
     /// `slink://`/`slinks://`) and performing initial SeedLink connection when using SeedLink.
+    ///
+    /// It does not return until the first SeedLink connection is up, so
+    /// [`Self::connection_status`] is only available from then on.
     pub async fn connect(config: RecordStreamConfig) -> Result<Self, RecordStreamError> {
         let mut hs = ClientHandshake::new(config.user_agent.clone(), config.streams.clone());
         hs.dialup = config.dialup;
@@ -464,6 +469,7 @@ impl RecordStream {
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
                     v3_auth_warned,
+                    status: ConnectionStatus::default(),
                 })
             }
             StreamEndpoint::Auto { shm_path, remote } => {
@@ -495,6 +501,7 @@ impl RecordStream {
                         ring_epoch: None,
                         rejected_stations: Vec::new(),
                         v3_auth_warned,
+                        status: ConnectionStatus::default(),
                     });
                 }
 
@@ -523,6 +530,7 @@ impl RecordStream {
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
                     v3_auth_warned,
+                    status: ConnectionStatus::default(),
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -547,6 +555,7 @@ impl RecordStream {
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
                     v3_auth_warned,
+                    status: ConnectionStatus::default(),
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -563,7 +572,9 @@ impl RecordStream {
         {
             warn_pinned_v3_auth(&warned, ep);
         }
-        Self::connect_info_only_with(config, warned).await
+        let stream = Self::connect_info_only_with(config, warned).await?;
+        stream.status.connected();
+        Ok(stream)
     }
 
     async fn connect_info_only_with(
@@ -619,6 +630,7 @@ impl RecordStream {
             ring_epoch: None,
             rejected_stations: Vec::new(),
             v3_auth_warned,
+            status: ConnectionStatus::default(),
         })
     }
 
@@ -649,6 +661,11 @@ impl RecordStream {
                 .or(self.session.protocol),
             TransportState::Shm(_) => None,
         }
+    }
+
+    /// Handle to the reconnect count and the last connection error.
+    pub fn connection_status(&self) -> ConnectionStatus {
+        self.status.clone()
     }
 
     /// Gracefully close the underlying SeedLink connection with `BYE`.
@@ -964,6 +981,7 @@ impl RecordStream {
         if let Err(ref e) = res
             && !matches!(e, RecordStreamError::Protocol(ProtoError::InvalidReply(_)))
         {
+            self.status.fatal(e, sl.endpoint.auth.as_ref());
             sl.conn = None;
             sl.awaiting_keepalive = false;
         }
@@ -1346,7 +1364,13 @@ impl RecordStream {
 
             match connect_res {
                 Ok(new_conn) => {
-                    note_rejected_stations(&mut self.rejected_stations, &new_conn.rejected);
+                    let auth = match &self.transport {
+                        TransportState::Shm(shm) => shm.backfill_endpoint.as_ref(),
+                        TransportState::SeedLink(_) => None,
+                    }
+                    .and_then(|ep| ep.auth.as_ref());
+                    note_rejected_stations(&mut self.rejected_stations, &new_conn.rejected, auth);
+                    self.status.backfill_recovered();
                     let should_count = if let TransportState::Shm(shm) = &mut self.transport {
                         shm.backfill
                             .rejected
@@ -1368,18 +1392,21 @@ impl RecordStream {
                 Err(e @ RecordStreamError::AuthFailed(_))
                 | Err(e @ RecordStreamError::InvalidConfig(_))
                 | Err(e @ RecordStreamError::TlsConfig(_)) => {
+                    self.record_fatal(&e);
                     return Err(e);
                 }
                 Err(e) => {
                     if let TransportState::Shm(shm) = &mut self.transport {
                         let delay = shm.backfill.backoff.next_delay();
-                        warn!(
-                            error = %e,
-                            attempt = shm.backfill.backoff.attempts(),
-                            delay_ms = delay.as_millis(),
-                            recovered = shm.backfill.recovered,
-                            last_seq = ?self.last_seq,
-                            "shm:// SeedLink backfill connect failed; retrying after backoff"
+                        self.status.failed(
+                            "shm:// SeedLink backfill connect failed; retrying after backoff",
+                            &e,
+                            shm.backfill_endpoint
+                                .as_ref()
+                                .and_then(|ep| ep.auth.as_ref()),
+                            delay,
+                            shm.backfill.backoff.attempts(),
+                            Some((shm.backfill.recovered, self.last_seq)),
                         );
                         shm.backfill.next_retry_at = Some(tokio::time::Instant::now() + delay);
                     }
@@ -1579,19 +1606,24 @@ impl RecordStream {
             }
             Err(e @ RecordStreamError::AuthFailed(_))
             | Err(e @ RecordStreamError::InvalidConfig(_))
-            | Err(e @ RecordStreamError::TlsConfig(_)) => Err(e),
+            | Err(e @ RecordStreamError::TlsConfig(_)) => {
+                self.record_fatal(&e);
+                Err(e)
+            }
             Err(e) => {
                 if let TransportState::Shm(shm) = &mut self.transport {
                     shm.backfill.conn = None;
                     shm.backfill.connecting = None;
                     let delay = shm.backfill.backoff.next_delay();
-                    warn!(
-                        error = %e,
-                        attempt = shm.backfill.backoff.attempts(),
-                        delay_ms = delay.as_millis(),
-                        recovered = shm.backfill.recovered,
-                        last_seq = ?self.last_seq,
-                        "shm:// SeedLink backfill interrupted; retrying after backoff"
+                    self.status.failed(
+                        "shm:// SeedLink backfill interrupted; retrying after backoff",
+                        &e,
+                        shm.backfill_endpoint
+                            .as_ref()
+                            .and_then(|ep| ep.auth.as_ref()),
+                        delay,
+                        shm.backfill.backoff.attempts(),
+                        Some((shm.backfill.recovered, self.last_seq)),
                     );
                     shm.backfill.next_retry_at = Some(tokio::time::Instant::now() + delay);
                 }
@@ -1668,16 +1700,22 @@ impl RecordStream {
 
             match connect_res {
                 Ok(new_conn) => {
-                    note_rejected_stations(&mut self.rejected_stations, &new_conn.rejected);
+                    note_rejected_stations(
+                        &mut self.rejected_stations,
+                        &new_conn.rejected,
+                        sl.endpoint.auth.as_ref(),
+                    );
                     self.session.protocol = Some(new_conn.protocol);
                     sl.next_retry_at = None;
                     sl.awaiting_keepalive = false;
                     sl.conn = Some(new_conn);
+                    self.status.connected();
                     return Ok(true);
                 }
                 Err(e @ RecordStreamError::AuthFailed(_))
                 | Err(e @ RecordStreamError::InvalidConfig(_))
                 | Err(e @ RecordStreamError::TlsConfig(_)) => {
+                    self.status.fatal(&e, sl.endpoint.auth.as_ref());
                     return Err(e);
                 }
                 // At startup this is a configuration mistake; later it may be an upstream hiccup.
@@ -1688,11 +1726,13 @@ impl RecordStream {
                 }
                 Err(e) => {
                     let delay = sl.backoff.next_delay();
-                    warn!(
-                        error = %e,
-                        delay_ms = delay.as_millis(),
-                        attempt = sl.backoff.attempts(),
-                        "SeedLink connect/negotiate failed; backing off"
+                    self.status.failed(
+                        "SeedLink connect/negotiate failed; backing off",
+                        &e,
+                        sl.endpoint.auth.as_ref(),
+                        delay,
+                        sl.backoff.attempts(),
+                        None,
                     );
                     sl.next_retry_at = Some(tokio::time::Instant::now() + delay);
                 }
@@ -1896,7 +1936,10 @@ impl RecordStream {
                     self.schedule_seedlink_disconnect(e);
                 }
                 Err(e @ RecordStreamError::AuthFailed(_))
-                | Err(e @ RecordStreamError::InvalidConfig(_)) => return Err(e),
+                | Err(e @ RecordStreamError::InvalidConfig(_)) => {
+                    self.record_fatal(&e);
+                    return Err(e);
+                }
                 Err(e) => {
                     self.schedule_seedlink_disconnect(e);
                 }
@@ -1927,14 +1970,26 @@ impl RecordStream {
             sl.connecting = None;
             sl.awaiting_keepalive = false;
             let delay = sl.backoff.next_delay();
-            warn!(
-                error = %err,
-                delay_ms = delay.as_millis(),
-                attempt = sl.backoff.attempts(),
-                "SeedLink stream interrupted; reconnecting after backoff"
+            self.status.failed(
+                "SeedLink stream interrupted; reconnecting after backoff",
+                &err,
+                sl.endpoint.auth.as_ref(),
+                delay,
+                sl.backoff.attempts(),
+                None,
             );
             sl.next_retry_at = Some(tokio::time::Instant::now() + delay);
         }
+    }
+
+    /// Keep an error that ends the stream in the [`ConnectionStatus`].
+    fn record_fatal(&self, error: &RecordStreamError) {
+        let endpoint = match &self.transport {
+            TransportState::Shm(shm) => shm.backfill_endpoint.as_ref(),
+            TransportState::SeedLink(sl) => Some(&sl.endpoint),
+        };
+        self.status
+            .fatal(error, endpoint.and_then(|ep| ep.auth.as_ref()));
     }
 
     fn advance_skipped_sequence(&mut self, seq: u64, station_id: Option<&str>) {
@@ -2166,9 +2221,14 @@ fn no_stations_accepted(rejected: &[(String, String)]) -> RecordStreamError {
 }
 
 /// Log stations that became refused or accepted since the previous connection.
-fn note_rejected_stations(known: &mut Vec<String>, rejected: &[(String, String)]) {
+fn note_rejected_stations(
+    known: &mut Vec<String>,
+    rejected: &[(String, String)],
+    auth: Option<&AuthCredentials>,
+) {
     for (station_id, reason) in rejected {
         if !known.contains(station_id) {
+            let reason = redact(reason.clone(), auth);
             warn!(%station_id, %reason, "SeedLink server rejected station; continuing without it");
         }
     }

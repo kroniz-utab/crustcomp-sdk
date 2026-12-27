@@ -10,6 +10,7 @@ pub mod client;
 pub mod envelope;
 pub mod error;
 pub mod statefile;
+mod status;
 pub mod tls;
 pub mod uri;
 
@@ -25,5 +26,6 @@ pub use envelope::{
 };
 pub use error::RecordStreamError;
 pub use statefile::{StateEntry, StateFile, StateFileFormat, StateParseWarning};
+pub use status::{ConnectionError, ConnectionStatus};
 pub use tls::{TlsClientOptions, build_rustls_client_config};
 pub use uri::{ProtocolPreference, SeedLinkEndpoint, StreamEndpoint, parse_stream_uri};
