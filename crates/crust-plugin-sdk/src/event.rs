@@ -77,7 +77,8 @@ pub fn is_valid_quakeml_event_type(raw: &str) -> bool {
     QUAKEML_EVENT_TYPES.contains(&lower.as_str())
 }
 
-/// Expand QuakeML event types with SeisComP `ExtraEventTypes` synonyms for filtering.
+/// Normalize requested QuakeML event types: trimmed, lower case, no duplicates. The flag is set when
+/// `unknown` was requested, which also selects events without a type.
 pub fn expand_event_types(requested: &[String]) -> (bool, Vec<String>) {
     let mut include_null = false;
     let mut names = Vec::new();
@@ -90,17 +91,6 @@ pub fn expand_event_types(requested: &[String]) -> (bool, Vec<String>) {
             include_null = true;
         }
         push_unique(&mut names, &lower);
-        match lower.as_str() {
-            "induced or triggered event" => {
-                push_unique(&mut names, "induced earthquake");
-            }
-            "other event" => {
-                push_unique(&mut names, "duplicate");
-                push_unique(&mut names, "not locatable");
-                push_unique(&mut names, "outside of network interest");
-            }
-            _ => {}
-        }
     }
     (include_null, names)
 }
