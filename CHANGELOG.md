@@ -5,6 +5,8 @@ Each crate has its own version. Entries are grouped by release date.
 ## Unreleased
 
 - **`crust-recordstream`**: `RecordStream::connect_with_status` reports into a `ConnectionStatus` the caller made, so failures before the first connection can be read.
+- **`crust-config`**: the SeisComP `.cfg` parser is a new implementation. It now also reports `include` or `del` without an argument as an error, and unquoted numbers with extra leading zeros and a fraction, such as `00.5`, stay text.
+- **`crust-plugin-sdk`** (behaviour change): `expand_event_types` no longer adds the non-QuakeML names `induced earthquake`, `duplicate`, `not locatable` and `outside of network interest`.
 
 ## 2026-12-27
 

@@ -1022,344 +1022,307 @@ fn parse_cfg_content(
     initial_ns: &[String],
     ctx: &mut CfgParseCtx<'_>,
 ) -> Result<(), ImportError> {
-    let logical_lines = collect_logical_lines(content, path)?;
-    let mut ns_stack: Vec<Vec<String>> = if initial_ns.is_empty() {
-        Vec::new()
-    } else {
-        vec![initial_ns.to_vec()]
+    let content = content.replace("\r\n", "\n");
+    let mut cursor = Cursor {
+        rest: &content,
+        line: 1,
+    };
+    let mut ns = initial_ns.to_vec();
+    let fail = |line: usize, message: &str| ImportError::CfgParse {
+        path: path.to_path_buf(),
+        line,
+        message: message.to_string(),
     };
 
-    for (line_no, line) in logical_lines {
-        parse_logical_line(&line, line_no, path, &mut ns_stack, ctx)?;
+    loop {
+        cursor.skip_blanks();
+        let line = cursor.line;
+        match cursor.peek() {
+            None => break,
+            Some('\n') => {
+                cursor.bump();
+            }
+            Some('#') => cursor.skip_comment(),
+            Some('}') => {
+                cursor.bump();
+                if ns.len() == initial_ns.len() {
+                    return Err(fail(line, "'}' has no namespace to close"));
+                }
+                ns.pop();
+            }
+            Some(_) => {
+                let closes = ns.len() > initial_ns.len();
+                let name = cursor
+                    .token(TokenKind::Name, closes)
+                    .map_err(|message| fail(line, message))?;
+                cursor.skip_blanks();
+                match cursor.peek() {
+                    Some('{') => {
+                        cursor.bump();
+                        if name.text.is_empty() {
+                            return Err(fail(line, "namespace is missing its name"));
+                        }
+                        ns.push(name.text);
+                    }
+                    Some('=') if !name.text.is_empty() => {
+                        cursor.bump();
+                        let items = cursor
+                            .list(TokenKind::Value, closes)
+                            .map_err(|message| fail(line, message))?;
+                        let key = full_key(&ns, &name.text);
+                        assign(key, items, path, line, ctx);
+                    }
+                    _ if !name.literal && name.text == "include" => {
+                        let items = cursor
+                            .list(TokenKind::Value, closes)
+                            .map_err(|message| fail(line, message))?;
+                        // `list` only returns a blank item when it is the sole one.
+                        match items.into_iter().next().filter(|item| !item.is_blank()) {
+                            Some(target) => include_file(&target.text, path, line, &ns, ctx)?,
+                            None => return Err(fail(line, "include does not name a file")),
+                        }
+                    }
+                    _ if !name.literal && name.text == "del" => {
+                        let items = cursor
+                            .list(TokenKind::DelName, closes)
+                            .map_err(|message| fail(line, message))?;
+                        if items.iter().any(Token::is_blank) {
+                            return Err(fail(line, "del does not name anything"));
+                        }
+                        for item in items {
+                            let key = full_key(&ns, &item.text);
+                            ctx.symbols.retain(|(existing, _, _)| *existing != key);
+                        }
+                    }
+                    _ => {
+                        return Err(fail(
+                            line,
+                            "expected 'name = value', 'name {', 'include' or 'del'",
+                        ));
+                    }
+                }
+            }
+        }
     }
 
-    if !ns_stack.is_empty() && ns_stack.len() > usize::from(!initial_ns.is_empty()) {
-        return Err(ImportError::CfgParse {
-            path: path.to_path_buf(),
-            line: content.lines().count().max(1),
-            message: "unclosed namespace block '{'".to_string(),
-        });
+    if ns.len() > initial_ns.len() {
+        let last_line = content.lines().count().max(1);
+        return Err(fail(last_line, "file ends inside an unclosed namespace"));
     }
-
     Ok(())
 }
 
-/// Strip `#` comments outside quotes/escapes and join `\` line continuations.
-fn collect_logical_lines(content: &str, path: &Path) -> Result<Vec<(usize, String)>, ImportError> {
-    let mut out = Vec::new();
-    let mut acc = String::new();
-    let mut start_line = 1usize;
-    let mut in_quotes = false;
-    let mut in_continuation = false;
-
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = raw_line.trim();
-
-        if !in_continuation {
-            start_line = line_no;
-        }
-
-        if trimmed.is_empty() && !in_continuation {
-            continue;
-        }
-
-        let mut continued = false;
-        let mut chars = trimmed.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if in_quotes {
-                if ch == '\\' {
-                    match chars.peek().copied() {
-                        Some('"') => {
-                            acc.push('\\');
-                            acc.push('"');
-                            chars.next();
-                        }
-                        Some('\\') => {
-                            acc.push('\\');
-                            acc.push('\\');
-                            chars.next();
-                        }
-                        None => {
-                            continued = true;
-                        }
-                        Some(_) => {
-                            acc.push('\\');
-                        }
-                    }
-                } else if ch == '"' {
-                    in_quotes = false;
-                    acc.push('"');
-                } else {
-                    acc.push(ch);
-                }
-            } else if ch == '\\' {
-                match chars.next() {
-                    Some(next) => {
-                        acc.push('\\');
-                        acc.push(next);
-                    }
-                    None => {
-                        continued = true;
-                    }
-                }
-            } else if ch == '"' {
-                in_quotes = true;
-                acc.push('"');
-            } else if ch == '#' {
-                break;
-            } else {
-                acc.push(ch);
-            }
-        }
-
-        if continued {
-            in_continuation = true;
-            continue;
-        }
-
-        in_continuation = false;
-        if in_quotes {
-            return Err(ImportError::CfgParse {
-                path: path.to_path_buf(),
-                line: start_line,
-                message: "unterminated '\"' string literal".to_string(),
-            });
-        }
-
-        let final_line = acc.trim();
-        if !final_line.is_empty() {
-            out.push((start_line, final_line.to_string()));
-        }
-        acc.clear();
-    }
-
-    if in_quotes {
-        return Err(ImportError::CfgParse {
-            path: path.to_path_buf(),
-            line: start_line,
-            message: "unterminated '\"' string literal".to_string(),
-        });
-    }
-
-    let final_line = acc.trim();
-    if !final_line.is_empty() {
-        out.push((start_line, final_line.to_string()));
-    }
-
-    Ok(out)
+/// What a [`Token`] is read as; decides where it ends and what `\n` means.
+#[derive(Clone, Copy, PartialEq)]
+enum TokenKind {
+    Name,
+    Value,
+    DelName,
 }
 
-fn parse_logical_line(
-    line: &str,
-    line_no: usize,
-    path: &Path,
-    ns_stack: &mut Vec<Vec<String>>,
-    ctx: &mut CfgParseCtx<'_>,
-) -> Result<(), ImportError> {
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
+/// One name or list item with surrounding white space removed.
+struct Token {
+    text: String,
+    /// Some part was quoted or escaped, so it is never typed or taken as a directive.
+    literal: bool,
+}
 
-    while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
+impl Token {
+    fn is_blank(&self) -> bool {
+        self.text.is_empty() && !self.literal
+    }
+}
 
-        if bytes[pos] == b'}' {
-            if ns_stack.pop().is_none() {
-                return Err(ImportError::CfgParse {
-                    path: path.to_path_buf(),
-                    line: line_no,
-                    message: "unexpected closing brace '}'".to_string(),
-                });
+/// Position in a file; [`Cursor::peek`] joins continued lines transparently.
+struct Cursor<'a> {
+    rest: &'a str,
+    line: usize,
+}
+
+impl Cursor<'_> {
+    fn peek(&mut self) -> Option<char> {
+        // A final `\` has no line to continue on; `token` reports it as dangling.
+        while self.rest.len() > 2 && self.rest.starts_with("\\\n") {
+            self.bump();
+            self.bump();
+            while self
+                .rest
+                .starts_with(|c: char| c != '\n' && c.is_whitespace())
+            {
+                self.bump();
             }
-            pos += 1;
-            continue;
         }
+        self.rest.chars().next()
+    }
 
-        let (lhs, after_lhs) = read_lhs_token(line, pos);
-        if lhs.is_empty() {
-            return Err(ImportError::CfgParse {
-                path: path.to_path_buf(),
-                line: line_no,
-                message: format!("unexpected token near '{}'", &line[pos..]),
-            });
+    /// Consume the next character as it stands, without joining lines.
+    fn bump(&mut self) -> Option<char> {
+        let mut chars = self.rest.chars();
+        let c = chars.next()?;
+        self.rest = chars.as_str();
+        self.line += usize::from(c == '\n');
+        Some(c)
+    }
+
+    fn skip_blanks(&mut self) {
+        while self.peek().is_some_and(|c| c != '\n' && c.is_whitespace()) {
+            self.bump();
         }
-        pos = after_lhs;
+    }
 
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
+    fn skip_comment(&mut self) {
+        while !self.rest.is_empty() && !self.rest.starts_with('\n') {
+            self.bump();
         }
+    }
 
-        let name = lhs.as_str();
-        if matches!(name, "del" | "include") && !starts_with_op(&line[pos..]) {
-            let (raw_rval, next_pos) = read_rvalue_slice(line, pos, !ns_stack.is_empty());
-            pos = next_pos;
-            let items = parse_rvalue(raw_rval, path, line_no)?.items;
-            if name == "include" {
-                if let Some(first) = items.first() {
-                    include_file(&first.text, path, line_no, &ns_stack.concat(), ctx)?;
-                }
-            } else {
-                let mut prefix = flatten_ns_prefix(ns_stack);
-                if !prefix.is_empty() {
-                    prefix.push('.');
-                }
-                for item in &items {
-                    let key = format!("{prefix}{}", item.text);
-                    ctx.symbols.retain(|(k, _, _)| k != &key);
-                }
-            }
-            continue;
+    /// Comma-separated items. An empty item is an error unless it is the only one.
+    fn list(&mut self, kind: TokenKind, closes: bool) -> Result<Vec<Token>, &'static str> {
+        let mut items = vec![self.token(kind, closes)?];
+        while self.peek() == Some(',') {
+            self.bump();
+            items.push(self.token(kind, closes)?);
         }
-
-        if pos < bytes.len() && bytes[pos] == b'{' {
-            let segments: Vec<String> = lhs
-                .split('.')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            if segments.is_empty() {
-                return Err(ImportError::CfgParse {
-                    path: path.to_path_buf(),
-                    line: line_no,
-                    message: "empty namespace name before '{'".to_string(),
-                });
-            }
-            ns_stack.push(segments);
-            pos += 1;
-            continue;
+        if items.len() > 1 && items.iter().any(Token::is_blank) {
+            return Err("list has an empty item");
         }
+        Ok(items)
+    }
 
-        if pos < bytes.len() && bytes[pos] == b'=' {
-            pos += 1;
-            let (raw_rval, next_pos) = read_rvalue_slice(line, pos, !ns_stack.is_empty());
-            pos = next_pos;
-
-            let prefix = flatten_ns_prefix(ns_stack);
-            let full_key = if prefix.is_empty() {
-                lhs
-            } else {
-                format!("{prefix}.{lhs}")
+    /// `closes`: this file has an open namespace, so a bare `}` ends a value.
+    fn token(&mut self, kind: TokenKind, closes: bool) -> Result<Token, &'static str> {
+        self.skip_blanks();
+        let mut text = String::new();
+        let mut literal = false;
+        // Length of `text` without trailing unquoted white space.
+        let mut keep = 0;
+        let mut open_variables = 0usize;
+        while let Some(c) = self.peek() {
+            let ends = match c {
+                '\n' | '#' => true,
+                ',' => kind != TokenKind::Name,
+                '}' => kind == TokenKind::Name || (open_variables == 0 && closes),
+                '=' | '{' => kind == TokenKind::Name,
+                _ => kind == TokenKind::Name && c.is_whitespace(),
             };
-
-            if raw_rval.trim().is_empty() {
-                ctx.warnings.push(ImportWarning {
-                    source: path.to_path_buf(),
-                    line: Some(line_no),
-                    key: Some(full_key),
-                    message: "empty value in assignment; skipped".to_string(),
-                });
-                continue;
+            if ends {
+                break;
             }
-
-            let parsed = parse_rvalue(raw_rval, path, line_no)?;
-            let value = parsed.into_toml_value();
-            collect_legacy_warnings(path, line_no, &full_key, &value, ctx.warnings);
-            upsert_symbol(ctx.symbols, full_key, value, line_no);
-            continue;
+            self.bump();
+            match c {
+                '"' => {
+                    literal = true;
+                    self.quoted(&mut text)?;
+                }
+                '\\' => {
+                    literal = true;
+                    let escaped = match self.bump() {
+                        None | Some('\n') => return Err("nothing follows the final '\\'"),
+                        Some('n') if kind == TokenKind::Value => '\n',
+                        Some('t') if kind == TokenKind::Value => '\t',
+                        Some(other) => other,
+                    };
+                    text.push(escaped);
+                }
+                _ => {
+                    text.push(c);
+                    if c == '$' && self.peek() == Some('{') {
+                        self.bump();
+                        text.push('{');
+                        open_variables += 1;
+                    } else if c == '}' {
+                        open_variables = open_variables.saturating_sub(1);
+                    }
+                    if c.is_whitespace() {
+                        continue;
+                    }
+                }
+            }
+            keep = text.len();
         }
+        text.truncate(keep);
+        Ok(Token { text, literal })
+    }
 
-        return Err(ImportError::CfgParse {
-            path: path.to_path_buf(),
-            line: line_no,
-            message: format!("expected '=' or '{{' after '{lhs}'"),
+    /// Append the rest of a quoted piece; the opening quote is already consumed.
+    fn quoted(&mut self, text: &mut String) -> Result<(), &'static str> {
+        loop {
+            self.peek();
+            match self.bump() {
+                None | Some('\n') => return Err("quoted string is never closed"),
+                Some('"') => return Ok(()),
+                Some('\\') => match self.rest.chars().next() {
+                    Some(c @ ('"' | '\\')) => {
+                        self.bump();
+                        text.push(c);
+                    }
+                    _ => text.push('\\'),
+                },
+                Some(c) => text.push(c),
+            }
+        }
+    }
+}
+
+fn full_key(ns: &[String], name: &str) -> String {
+    let mut key = String::new();
+    for part in ns {
+        key.push_str(part);
+        key.push('.');
+    }
+    key.push_str(name);
+    key
+}
+
+fn assign(key: String, items: Vec<Token>, path: &Path, line: usize, ctx: &mut CfgParseCtx<'_>) {
+    if items.iter().all(Token::is_blank) {
+        ctx.warnings.push(ImportWarning {
+            source: path.to_path_buf(),
+            line: Some(line),
+            key: Some(key),
+            message: "empty value in assignment; skipped".to_string(),
         });
+        return;
     }
-
-    Ok(())
-}
-
-fn starts_with_op(rest: &str) -> bool {
-    rest.starts_with('=') || rest.starts_with('{')
-}
-
-fn flatten_ns_prefix(ns_stack: &[Vec<String>]) -> String {
-    ns_stack
-        .iter()
-        .flat_map(|group| group.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-fn read_lhs_token(line: &str, start: usize) -> (String, usize) {
-    let mut token = String::new();
-    let mut escaped = false;
-    let mut end = start;
-
-    for (offset, ch) in line[start..].char_indices() {
-        if escaped {
-            token.push(ch);
-            escaped = false;
-            end = start + offset + ch.len_utf8();
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            end = start + offset + 1;
-            continue;
-        }
-        if ch.is_ascii_whitespace() || ch == '=' || ch == '{' || ch == '}' {
-            break;
-        }
-        token.push(ch);
-        end = start + offset + ch.len_utf8();
+    let mut values: Vec<toml::Value> = items.into_iter().map(typed_value).collect();
+    let value = if values.len() == 1 {
+        values.remove(0)
+    } else {
+        toml::Value::Array(values)
+    };
+    collect_legacy_warnings(path, line, &key, &value, ctx.warnings);
+    match ctx.symbols.iter_mut().find(|(k, _, _)| *k == key) {
+        Some(symbol) => (symbol.1, symbol.2) = (value, line),
+        None => ctx.symbols.push((key, value, line)),
     }
-
-    (token, end)
 }
 
-fn read_rvalue_slice(line: &str, start: usize, inside_ns: bool) -> (&str, usize) {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut var_brace_depth = 0usize;
-    let mut iter = line[start..].char_indices().peekable();
-
-    while let Some((offset, ch)) = iter.next() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_quotes {
-            if ch == '\\' {
-                if matches!(iter.peek(), Some((_, '"' | '\\'))) {
-                    iter.next();
-                }
-            } else if ch == '"' {
-                in_quotes = false;
+fn typed_value(token: Token) -> toml::Value {
+    let Token { text, literal } = token;
+    if literal {
+        return toml::Value::String(text);
+    }
+    if text.eq_ignore_ascii_case("true") {
+        return toml::Value::Boolean(true);
+    }
+    if text.eq_ignore_ascii_case("false") {
+        return toml::Value::Boolean(false);
+    }
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(&text).as_bytes();
+    let numeric_start = digits.first().is_some_and(u8::is_ascii_digit);
+    let padded = matches!(digits, [b'0', second, ..] if second.is_ascii_digit());
+    if numeric_start && !padded {
+        if digits.iter().all(u8::is_ascii_digit) {
+            if let Ok(int) = text.parse() {
+                return toml::Value::Integer(int);
             }
-            continue;
-        }
-
-        match ch {
-            '\\' => {
-                escaped = true;
-            }
-            '"' => {
-                in_quotes = true;
-            }
-            '$' => {
-                if let Some((_, '{')) = iter.peek().copied() {
-                    iter.next();
-                    var_brace_depth += 1;
-                }
-            }
-            '}' => {
-                if var_brace_depth > 0 {
-                    var_brace_depth -= 1;
-                } else if inside_ns {
-                    let end = start + offset;
-                    return (&line[start..end], end);
-                }
-            }
-            _ => {}
+        } else if let Ok(float) = text.parse::<f64>()
+            && float.is_finite()
+        {
+            return toml::Value::Float(float);
         }
     }
-
-    (&line[start..], line.len())
+    toml::Value::String(text)
 }
 
 fn is_nonexistent_path_outside_root(resolved: &Path, root: &Path) -> Result<bool, ImportError> {
@@ -1416,218 +1379,6 @@ fn ancestor_escapes_root(path: &Path, root: &Path) -> Result<bool, ImportError> 
         || path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir)))
-}
-
-fn upsert_symbol(
-    symbols: &mut Vec<(String, toml::Value, usize)>,
-    key: String,
-    value: toml::Value,
-    line_no: usize,
-) {
-    if let Some(existing) = symbols.iter_mut().find(|(k, _, _)| k == &key) {
-        existing.1 = value;
-        existing.2 = line_no;
-    } else {
-        symbols.push((key, value, line_no));
-    }
-}
-
-struct RValueItem {
-    text: String,
-    quoted_or_escaped: bool,
-}
-
-struct ParsedRValue {
-    items: Vec<RValueItem>,
-    is_list: bool,
-}
-
-impl ParsedRValue {
-    fn into_toml_value(mut self) -> toml::Value {
-        if self.is_list {
-            toml::Value::Array(self.items.into_iter().map(item_to_toml_value).collect())
-        } else if let Some(single) = self.items.pop() {
-            item_to_toml_value(single)
-        } else {
-            toml::Value::String(String::new())
-        }
-    }
-}
-
-fn parse_rvalue(raw: &str, path: &Path, line_no: usize) -> Result<ParsedRValue, ImportError> {
-    let mut items = Vec::new();
-    let mut current = String::new();
-    let mut pending_ws = String::new();
-    let mut current_quoted_or_escaped = false;
-    let mut in_quotes = false;
-    let mut is_list = false;
-    let mut has_content = false;
-    let mut chars = raw.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '\\' {
-                match chars.peek().copied() {
-                    Some('"') => {
-                        current.push('"');
-                        chars.next();
-                    }
-                    Some('\\') => {
-                        current.push('\\');
-                        chars.next();
-                    }
-                    _ => current.push('\\'),
-                }
-            } else if ch == '"' {
-                in_quotes = false;
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-
-        match ch {
-            '\\' => {
-                if !pending_ws.is_empty() {
-                    current.push_str(&pending_ws);
-                    pending_ws.clear();
-                }
-                current_quoted_or_escaped = true;
-                has_content = true;
-                match chars.next() {
-                    Some('n') => current.push('\n'),
-                    Some('t') => current.push('\t'),
-                    Some(other) => current.push(other),
-                    None => {
-                        return Err(ImportError::CfgParse {
-                            path: path.to_path_buf(),
-                            line: line_no,
-                            message: "dangling escape '\\' in value".to_string(),
-                        });
-                    }
-                }
-            }
-            '"' => {
-                if !pending_ws.is_empty() {
-                    current.push_str(&pending_ws);
-                    pending_ws.clear();
-                }
-                in_quotes = true;
-                current_quoted_or_escaped = true;
-                has_content = true;
-            }
-            ',' => {
-                if !has_content {
-                    return Err(ImportError::CfgParse {
-                        path: path.to_path_buf(),
-                        line: line_no,
-                        message: "empty element before ',' in list".to_string(),
-                    });
-                }
-                pending_ws.clear();
-                items.push(RValueItem {
-                    text: std::mem::take(&mut current),
-                    quoted_or_escaped: current_quoted_or_escaped,
-                });
-                current_quoted_or_escaped = false;
-                has_content = false;
-                is_list = true;
-            }
-            c if c.is_ascii_whitespace() => {
-                if has_content {
-                    pending_ws.push(c);
-                }
-            }
-            other => {
-                if !pending_ws.is_empty() {
-                    current.push_str(&pending_ws);
-                    pending_ws.clear();
-                }
-                current.push(other);
-                has_content = true;
-            }
-        }
-    }
-
-    if in_quotes {
-        return Err(ImportError::CfgParse {
-            path: path.to_path_buf(),
-            line: line_no,
-            message: "unterminated '\"' in value".to_string(),
-        });
-    }
-
-    if is_list && !has_content {
-        return Err(ImportError::CfgParse {
-            path: path.to_path_buf(),
-            line: line_no,
-            message: "trailing ',' in list".to_string(),
-        });
-    }
-
-    pending_ws.clear();
-    if has_content {
-        items.push(RValueItem {
-            text: current,
-            quoted_or_escaped: current_quoted_or_escaped,
-        });
-    }
-
-    Ok(ParsedRValue { items, is_list })
-}
-
-fn item_to_toml_value(item: RValueItem) -> toml::Value {
-    if item.quoted_or_escaped {
-        return toml::Value::String(item.text);
-    }
-
-    if item.text.eq_ignore_ascii_case("true") {
-        return toml::Value::Boolean(true);
-    }
-    if item.text.eq_ignore_ascii_case("false") {
-        return toml::Value::Boolean(false);
-    }
-    if let Some(int_val) = parse_clean_i64(&item.text) {
-        return toml::Value::Integer(int_val);
-    }
-    if let Some(float_val) = parse_clean_f64(&item.text) {
-        return toml::Value::Float(float_val);
-    }
-
-    toml::Value::String(item.text)
-}
-
-fn parse_clean_i64(s: &str) -> Option<i64> {
-    let digits = s
-        .strip_prefix('-')
-        .or_else(|| s.strip_prefix('+'))
-        .unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // Preserve leading-zero codes such as location code `00` or `01` as strings.
-    if digits.len() > 1 && digits.starts_with('0') {
-        return None;
-    }
-    s.parse::<i64>().ok()
-}
-
-fn parse_clean_f64(s: &str) -> Option<f64> {
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        return None;
-    }
-    let unsigned = s
-        .strip_prefix('-')
-        .or_else(|| s.strip_prefix('+'))
-        .unwrap_or(s);
-    if !unsigned.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let int_part = unsigned.split(['.', 'e', 'E']).next().unwrap_or(unsigned);
-    if int_part.len() > 1 && int_part.starts_with('0') {
-        return None;
-    }
-    s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Reserved TOML key used to preserve a SeisComP prefix's scalar/list value
@@ -2370,5 +2121,186 @@ foo = bar
         fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).expect("chmod");
         let err = open_regular_nofollow(&file).expect_err("EACCES must be returned");
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    fn parse(raw: &str) -> (toml::Table, Vec<ImportWarning>) {
+        parse_cfg_str(raw, Path::new("t.cfg")).expect(raw)
+    }
+
+    fn string(raw: &str) -> String {
+        let (tbl, _) = parse(raw);
+        tbl["k"].as_str().expect(raw).to_string()
+    }
+
+    #[test]
+    fn escapes_quotes_and_comments() {
+        for (raw, want) in [
+            (r"k = a\#b # note", "a#b"),
+            (r"k = a\nb\tc\qd", "a\nb\tcqd"),
+            (r#"k = "a\nb \" c\\ \q #""#, "a\\nb \" c\\ \\q #"),
+            (r#"k = "a b"\n"c""#, "a b\nc"),
+            (r#"k = pre" mid "post"#, "pre mid post"),
+            (r"k = \ x\ ", " x "),
+            (r#"k = """#, ""),
+            (r#"k = "  ""#, "  "),
+            ("k = Ünï  çødé 地震 ", "Ünï  çødé 地震"),
+            ("k = a b\r\n", "a b"),
+        ] {
+            assert_eq!(string(raw), want, "{raw}");
+        }
+        assert_eq!(parse(r"odd\=na\me = 1").0["odd=name"].as_integer(), Some(1));
+        assert_eq!(parse(r"a\nb = 1").0["anb"].as_integer(), Some(1));
+    }
+
+    #[test]
+    fn continuation_lines() {
+        for (raw, want) in [
+            ("k = one \\\n    two", "one two"),
+            ("k = on\\\n    e", "one"),
+            ("k = \"ab \\\n    cd\"", "ab cd"),
+            ("k = \"ab\"\\\n  \"cd\"", "abcd"),
+            ("k \\\n = \\\r\n v", "v"),
+            ("k = end\\\\\nj = 1", "end\\"),
+        ] {
+            assert_eq!(string(raw), want, "{raw:?}");
+        }
+        // A comment is never continued.
+        assert_eq!(string("# c \\\nk = v"), "v");
+    }
+
+    #[test]
+    fn lists_and_types() {
+        let (tbl, _) = parse(
+            "l = a, \"b, c\", d\\,e\nb = TrUe, fAlSe, \"true\"\n\
+             i = -3, +4, 0, 9223372036854775807\n\
+             f = 0.5, -1.5e3, 2E2\n\
+             s = 00, 01, -007, 00.5, 9223372036854775808, .5, 1.2.3, 1e999, inf, nan, +, 1\\0\n",
+        );
+        let list = |key: &str| tbl[key].as_array().expect("list").clone();
+        let strings = |values: Vec<toml::Value>| {
+            values
+                .iter()
+                .map(|v| v.as_str().expect("string").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(strings(list("l")), ["a", "b, c", "d,e"]);
+        assert_eq!(list("b"), [true.into(), false.into(), "true".into()]);
+        assert_eq!(
+            list("i"),
+            [(-3).into(), 4.into(), 0.into(), i64::MAX.into()]
+        );
+        assert_eq!(list("f"), [0.5.into(), (-1500.0).into(), 200.0.into()]);
+        assert_eq!(strings(list("s")).len(), 12);
+    }
+
+    #[test]
+    fn namespaces_and_braces() {
+        let (tbl, warnings) = parse(
+            "a.b { c = 1 }\na { b { d = ${V}} }\nx { y { k = \"}\" } }\n\
+             e { v = p\\}q\n} top = a}b\nz { } include = 3\n",
+        );
+        assert_eq!(tbl["a"]["b"]["c"].as_integer(), Some(1));
+        assert_eq!(tbl["a"]["b"]["d"].as_str(), Some("${V}"));
+        assert_eq!(tbl["x"]["y"]["k"].as_str(), Some("}"));
+        assert_eq!(tbl["e"]["v"].as_str(), Some("p}q"));
+        assert_eq!(tbl["top"].as_str(), Some("a}b"));
+        assert_eq!(tbl["include"].as_integer(), Some(3));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(string("k = @NAME@"), "@NAME@");
+    }
+
+    #[test]
+    fn last_assignment_wins_in_the_first_position() {
+        let mut symbols = Vec::new();
+        let mut ctx = CfgParseCtx {
+            containment_root: None,
+            visited: &mut BTreeSet::new(),
+            symbols: &mut symbols,
+            warnings: &mut Vec::new(),
+        };
+        parse_cfg_content("a = 1\nb = 2\na = 3", Path::new("t.cfg"), &[], &mut ctx).expect("parse");
+        assert_eq!(
+            symbols,
+            [("a".into(), 3.into(), 3), ("b".into(), 2.into(), 2)]
+        );
+    }
+
+    #[test]
+    fn missing_values_warn_and_are_skipped() {
+        let (tbl, warnings) = parse("ns {\n a =   # none\n b = }\n");
+        assert!(tbl.is_empty(), "{tbl:?}");
+        let got: Vec<_> = warnings
+            .iter()
+            .map(|w| (w.line, w.key.as_deref(), w.message.as_str()))
+            .collect();
+        let message = "empty value in assignment; skipped";
+        assert_eq!(
+            got,
+            [
+                (Some(2), Some("ns.a"), message),
+                (Some(3), Some("ns.b"), message)
+            ]
+        );
+    }
+
+    #[test]
+    fn syntax_errors_report_the_statement_line() {
+        for (raw, want_line, want) in [
+            ("\nk = \"open", 2, "never closed"),
+            ("k = \"a\nb\"", 1, "never closed"),
+            ("k = a, \\\n \"open", 1, "never closed"),
+            ("k = x\\", 1, "final"),
+            ("k = x\\\n", 1, "final"),
+            ("\n}", 2, "no namespace"),
+            ("a {\n\nk = 1\n", 3, "unclosed"),
+            ("{ }", 1, "missing its name"),
+            ("\njust words", 2, "expected"),
+            ("= 1", 1, "expected"),
+            ("two words = 1", 1, "expected"),
+            ("include", 1, "include does not name"),
+            ("del # x", 1, "del does not name"),
+            ("k = a,,b", 1, "empty item"),
+            ("k = a,", 1, "empty item"),
+            ("del a,", 1, "empty item"),
+        ] {
+            match parse_cfg_str(raw, Path::new("t.cfg")) {
+                Err(ImportError::CfgParse { line, message, .. }) => {
+                    assert_eq!(line, want_line, "{raw:?}");
+                    assert!(message.contains(want), "{raw:?}: {message}");
+                }
+                other => panic!("{raw:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn included_file_cannot_close_the_including_namespace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().join("main.cfg");
+        fs::write(&main, "ns { include sub.cfg\n}\n").expect("write");
+        fs::write(dir.path().join("sub.cfg"), "a = x}\n}\n").expect("write");
+        let err = parse_cfg_file(&main, &mut Vec::new()).expect_err("stray brace");
+        assert!(
+            matches!(err, ImportError::CfgParse { line: 2, .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn arbitrary_input_never_panics() {
+        let alphabet = [
+            'a', ' ', '\n', '\r', '\\', '"', '#', ',', '=', '{', '}', '$', '.', 'é', '0',
+        ];
+        let mut seed = 1u64;
+        for _ in 0..20_000 {
+            let raw: String = (0..24)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    alphabet[(seed >> 33) as usize % alphabet.len()]
+                })
+                .collect();
+            // `include` is not in the alphabet, so nothing touches the filesystem.
+            let _ = parse_cfg_str(&raw, Path::new("t.cfg"));
+        }
     }
 }
