@@ -40,4 +40,4 @@ locally while the crates resolve from crates.io once published.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
