@@ -883,9 +883,14 @@ pub fn parse_cfg_file(
     parse_cfg_file_with_root(path, root.as_deref(), warnings)
 }
 
+const MAX_INCLUDE_DEPTH: usize = 32;
+const MAX_KEY_SEGMENTS: usize = 64;
+const MAX_KEY_BYTES: usize = 4096;
+
 struct CfgParseCtx<'a> {
     containment_root: Option<&'a Path>,
     visited: &'a mut BTreeSet<PathBuf>,
+    include_depth: usize,
     symbols: &'a mut Vec<(String, toml::Value, usize)>,
     warnings: &'a mut Vec<ImportWarning>,
 }
@@ -900,6 +905,7 @@ fn parse_cfg_file_with_root(
     let mut ctx = CfgParseCtx {
         containment_root,
         visited: &mut visited,
+        include_depth: 0,
         symbols: &mut symbols,
         warnings,
     };
@@ -926,6 +932,7 @@ pub fn parse_cfg_str(
     let mut ctx = CfgParseCtx {
         containment_root: containment_root.as_deref(),
         visited: &mut visited,
+        include_depth: 0,
         symbols: &mut symbols,
         warnings: &mut warnings,
     };
@@ -967,6 +974,13 @@ fn load_cfg(
     if !ctx.visited.insert(canonical.clone()) {
         return Ok(());
     }
+    if ctx.include_depth > MAX_INCLUDE_DEPTH {
+        return Err(ImportError::CfgParse {
+            path: source.to_owned(),
+            line,
+            message: format!("includes nest more than {MAX_INCLUDE_DEPTH} deep"),
+        });
+    }
     let content = read_lossy(&canonical, ctx.warnings)?;
     parse_cfg_content(&content, &canonical, namespace, ctx)
 }
@@ -986,7 +1000,10 @@ fn include_file(
                     .containment_root
                     .is_some_and(|root| !file.starts_with(root)) =>
         {
-            return load_cfg(file, path, line_no, namespace, ctx);
+            ctx.include_depth += 1;
+            let loaded = load_cfg(file, path, line_no, namespace, ctx);
+            ctx.include_depth -= 1;
+            return loaded;
         }
         Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -1027,7 +1044,12 @@ fn parse_cfg_content(
         rest: &content,
         line: 1,
     };
-    let mut ns = initial_ns.to_vec();
+    let mut ns = Key {
+        text: initial_ns.join("."),
+        segments: initial_ns.len(),
+    };
+    // Namespaces to return to, one per block opened in this file.
+    let mut outer: Vec<Key> = Vec::new();
     let fail = |line: usize, message: &str| ImportError::CfgParse {
         path: path.to_path_buf(),
         line,
@@ -1045,13 +1067,12 @@ fn parse_cfg_content(
             Some('#') => cursor.skip_comment(),
             Some('}') => {
                 cursor.bump();
-                if ns.len() == initial_ns.len() {
-                    return Err(fail(line, "'}' has no namespace to close"));
-                }
-                ns.pop();
+                ns = outer
+                    .pop()
+                    .ok_or_else(|| fail(line, "'}' has no namespace to close"))?;
             }
             Some(_) => {
-                let closes = ns.len() > initial_ns.len();
+                let closes = !outer.is_empty();
                 let name = cursor
                     .token(TokenKind::Name, closes)
                     .map_err(|message| fail(line, message))?;
@@ -1059,18 +1080,16 @@ fn parse_cfg_content(
                 match cursor.peek() {
                     Some('{') => {
                         cursor.bump();
-                        if name.text.is_empty() {
-                            return Err(fail(line, "namespace is missing its name"));
-                        }
-                        ns.push(name.text);
+                        let inner = ns.join(&name.text).map_err(|m| fail(line, &m))?;
+                        outer.push(std::mem::replace(&mut ns, inner));
                     }
                     Some('=') if !name.text.is_empty() => {
                         cursor.bump();
                         let items = cursor
                             .list(TokenKind::Value, closes)
                             .map_err(|message| fail(line, message))?;
-                        let key = full_key(&ns, &name.text);
-                        assign(key, items, path, line, ctx);
+                        let key = ns.join(&name.text).map_err(|m| fail(line, &m))?;
+                        assign(key.text, items, path, line, ctx);
                     }
                     _ if !name.literal && name.text == "include" => {
                         let items = cursor
@@ -1078,7 +1097,11 @@ fn parse_cfg_content(
                             .map_err(|message| fail(line, message))?;
                         // `list` only returns a blank item when it is the sole one.
                         match items.into_iter().next().filter(|item| !item.is_blank()) {
-                            Some(target) => include_file(&target.text, path, line, &ns, ctx)?,
+                            Some(target) => {
+                                let namespace: Vec<String> =
+                                    ns.text.split_terminator('.').map(String::from).collect();
+                                include_file(&target.text, path, line, &namespace, ctx)?;
+                            }
                             None => return Err(fail(line, "include does not name a file")),
                         }
                     }
@@ -1090,8 +1113,8 @@ fn parse_cfg_content(
                             return Err(fail(line, "del does not name anything"));
                         }
                         for item in items {
-                            let key = full_key(&ns, &item.text);
-                            ctx.symbols.retain(|(existing, _, _)| *existing != key);
+                            let key = ns.join(&item.text).map_err(|m| fail(line, &m))?;
+                            ctx.symbols.retain(|(existing, _, _)| *existing != key.text);
                         }
                     }
                     _ => {
@@ -1105,11 +1128,16 @@ fn parse_cfg_content(
         }
     }
 
-    if ns.len() > initial_ns.len() {
+    if !outer.is_empty() {
         let last_line = content.lines().count().max(1);
         return Err(fail(last_line, "file ends inside an unclosed namespace"));
     }
     Ok(())
+}
+
+/// White space in this format is ASCII only.
+fn is_space(c: char) -> bool {
+    c.is_ascii_whitespace()
 }
 
 /// What a [`Token`] is read as; decides where it ends and what `\n` means.
@@ -1139,20 +1167,20 @@ struct Cursor<'a> {
     line: usize,
 }
 
-impl Cursor<'_> {
+impl<'a> Cursor<'a> {
     fn peek(&mut self) -> Option<char> {
         // A final `\` has no line to continue on; `token` reports it as dangling.
-        while self.rest.len() > 2 && self.rest.starts_with("\\\n") {
-            self.bump();
-            self.bump();
-            while self
-                .rest
-                .starts_with(|c: char| c != '\n' && c.is_whitespace())
-            {
-                self.bump();
-            }
+        while let Some(next) = self.after_line_end().filter(|next| !next.is_empty()) {
+            self.line += 1;
+            self.rest = next.trim_start_matches(|c| c != '\n' && is_space(c));
         }
         self.rest.chars().next()
+    }
+
+    /// If only a `\`, spaces and tabs are left on this line: the text after it.
+    fn after_line_end(&self) -> Option<&'a str> {
+        let tail = self.rest.strip_prefix('\\')?;
+        tail.trim_start_matches([' ', '\t']).strip_prefix('\n')
     }
 
     /// Consume the next character as it stands, without joining lines.
@@ -1165,7 +1193,7 @@ impl Cursor<'_> {
     }
 
     fn skip_blanks(&mut self) {
-        while self.peek().is_some_and(|c| c != '\n' && c.is_whitespace()) {
+        while self.peek().is_some_and(|c| c != '\n' && is_space(c)) {
             self.bump();
         }
     }
@@ -1203,21 +1231,26 @@ impl Cursor<'_> {
                 ',' => kind != TokenKind::Name,
                 '}' => kind == TokenKind::Name || (open_variables == 0 && closes),
                 '=' | '{' => kind == TokenKind::Name,
-                _ => kind == TokenKind::Name && c.is_whitespace(),
+                _ => kind == TokenKind::Name && is_space(c),
             };
             if ends {
                 break;
             }
             self.bump();
             match c {
-                '"' => {
+                '"' if kind != TokenKind::Name => {
                     literal = true;
                     self.quoted(&mut text)?;
                 }
                 '\\' => {
                     literal = true;
+                    // `peek` joined every continued line, so a line end here is the last.
+                    let tail = self.rest.trim_start_matches([' ', '\t']);
+                    if tail.is_empty() || tail.starts_with('\n') {
+                        return Err("nothing follows the final '\\'");
+                    }
                     let escaped = match self.bump() {
-                        None | Some('\n') => return Err("nothing follows the final '\\'"),
+                        None => return Err("nothing follows the final '\\'"),
                         Some('n') if kind == TokenKind::Value => '\n',
                         Some('t') if kind == TokenKind::Value => '\t',
                         Some(other) => other,
@@ -1233,7 +1266,7 @@ impl Cursor<'_> {
                     } else if c == '}' {
                         open_variables = open_variables.saturating_sub(1);
                     }
-                    if c.is_whitespace() {
+                    if is_space(c) {
                         continue;
                     }
                 }
@@ -1264,14 +1297,35 @@ impl Cursor<'_> {
     }
 }
 
-fn full_key(ns: &[String], name: &str) -> String {
-    let mut key = String::new();
-    for part in ns {
-        key.push_str(part);
-        key.push('.');
+/// A normalised dotted name within the size limits: no empty segments.
+struct Key {
+    text: String,
+    segments: usize,
+}
+
+impl Key {
+    /// `name` under `self`. The cost of the prefix is bounded by [`MAX_KEY_BYTES`].
+    fn join(&self, name: &str) -> Result<Key, String> {
+        let mut text = self.text.clone();
+        let mut segments = self.segments;
+        for segment in name.split('.').filter(|s| !s.is_empty()) {
+            segments += 1;
+            if segments > MAX_KEY_SEGMENTS {
+                return Err(format!("key exceeds {MAX_KEY_SEGMENTS} segments"));
+            }
+            if !text.is_empty() {
+                text.push('.');
+            }
+            text.push_str(segment);
+            if text.len() > MAX_KEY_BYTES {
+                return Err(format!("key exceeds {MAX_KEY_BYTES} bytes"));
+            }
+        }
+        if segments == self.segments {
+            return Err("name has no non-empty segment".to_string());
+        }
+        Ok(Key { text, segments })
     }
-    key.push_str(name);
-    key
 }
 
 fn assign(key: String, items: Vec<Token>, path: &Path, line: usize, ctx: &mut CfgParseCtx<'_>) {
@@ -1584,10 +1638,16 @@ fn collect_strings<'a>(val: &'a toml::Value, out: &mut Vec<&'a str>) {
 fn find_variable_refs(s: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut i = 0usize;
+    // Without this, every unclosed `${` would scan to the end of the value.
+    let last_close = s.rfind('}');
 
     while i < s.len() {
         let rest = &s[i..];
-        if let Some(rel_end) = rest.strip_prefix("${").and_then(|inner| inner.find('}')) {
+        if let Some(rel_end) = rest
+            .strip_prefix("${")
+            .filter(|_| last_close > Some(i))
+            .and_then(|inner| inner.find('}'))
+        {
             let end = i + 2 + rel_end + 1;
             found.push(s[i..end].to_string());
             i = end;
@@ -2140,7 +2200,7 @@ foo = bar
             (r#"k = "a\nb \" c\\ \q #""#, "a\\nb \" c\\ \\q #"),
             (r#"k = "a b"\n"c""#, "a b\nc"),
             (r#"k = pre" mid "post"#, "pre mid post"),
-            (r"k = \ x\ ", " x "),
+            (r"k = \ x\ # c", " x "),
             (r#"k = """#, ""),
             (r#"k = "  ""#, "  "),
             ("k = Ünï  çødé 地震 ", "Ünï  çødé 地震"),
@@ -2215,6 +2275,7 @@ foo = bar
         let mut ctx = CfgParseCtx {
             containment_root: None,
             visited: &mut BTreeSet::new(),
+            include_depth: 0,
             symbols: &mut symbols,
             warnings: &mut Vec::new(),
         };
@@ -2251,9 +2312,15 @@ foo = bar
             ("k = a, \\\n \"open", 1, "never closed"),
             ("k = x\\", 1, "final"),
             ("k = x\\\n", 1, "final"),
+            ("k = x\\ ", 1, "final"),
+            ("k = x\\ \t\n", 1, "final"),
+            (". = 1", 1, "non-empty segment"),
+            (".. {\n}", 1, "non-empty segment"),
+            ("del .", 1, "non-empty segment"),
+            ("del \"\"", 1, "non-empty segment"),
             ("\n}", 2, "no namespace"),
             ("a {\n\nk = 1\n", 3, "unclosed"),
-            ("{ }", 1, "missing its name"),
+            ("{ }", 1, "non-empty segment"),
             ("\njust words", 2, "expected"),
             ("= 1", 1, "expected"),
             ("two words = 1", 1, "expected"),
@@ -2302,5 +2369,97 @@ foo = bar
             // `include` is not in the alphabet, so nothing touches the filesystem.
             let _ = parse_cfg_str(&raw, Path::new("t.cfg"));
         }
+    }
+
+    #[test]
+    fn continuation_allows_trailing_blanks() {
+        for (raw, want) in [
+            ("k = one \\ \t\n  two", "one two"),
+            ("k = \"ab\\  \r\n  cd\"", "abcd"),
+            ("k \\\t\n= v", "v"),
+            ("k = a\\ b", "a b"),
+        ] {
+            assert_eq!(string(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn only_ascii_is_white_space() {
+        assert_eq!(string("k = \u{a0}v\u{3000}"), "\u{a0}v\u{3000}");
+        assert_eq!(string("k = a \\\n\u{a0}b"), "a \u{a0}b");
+        assert!(parse("n\u{a0}m = 1").0.contains_key("n\u{a0}m"));
+    }
+
+    #[test]
+    fn quotes_in_names_are_ordinary_characters() {
+        let (tbl, _) = parse("\"a\" = 1\n\"n { k = 2 }\n\"del\" { }\nx = 3\ndel \"x\"");
+        assert_eq!(tbl["\"a\""].as_integer(), Some(1));
+        assert_eq!(tbl["\"n"]["k"].as_integer(), Some(2));
+        assert!(!tbl.contains_key("x"));
+    }
+
+    #[test]
+    fn names_are_normalised() {
+        let (tbl, _) = parse(".a..b. = 1\na.b = 2\n..n.. { m = 3\n n2 = 4 }\ndel n..m");
+        assert_eq!(tbl["a"]["b"].as_integer(), Some(2));
+        assert_eq!(tbl["n"].as_table().expect("n").len(), 1);
+        assert_eq!(tbl["n"]["n2"].as_integer(), Some(4));
+    }
+
+    #[test]
+    fn key_limits() {
+        let segments = |n: usize| vec!["a"; n].join(".");
+        let bytes = |n: usize| "a".repeat(n);
+        parse(&format!("{} = 1", segments(64)));
+        parse(&format!("{} = 1", bytes(4096)));
+        parse(&format!("{} {{ b = 1 }}", bytes(4094)));
+        for (raw, limit) in [
+            (format!("{} = 1", segments(65)), "64 segments"),
+            (format!("{} {{ b = 1 }}", segments(64)), "64 segments"),
+            (format!("del {}", segments(65)), "64 segments"),
+            ("a.".repeat(50_000) + "k=1", "64 segments"),
+            ("n {".repeat(4_000) + &"}".repeat(4_000), "64 segments"),
+            (format!("{} = 1", bytes(4097)), "4096 bytes"),
+            (format!("{} {{ b = 1 }}", bytes(4095)), "4096 bytes"),
+        ] {
+            match parse_cfg_str(&raw, Path::new("t.cfg")) {
+                Err(ImportError::CfgParse { line, message, .. }) => {
+                    assert_eq!(line, 1);
+                    assert!(message.contains(limit), "{message}");
+                }
+                other => panic!("{limit}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn include_depth_is_limited() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = |i: usize| dir.path().join(format!("{i}.cfg"));
+        for i in 0..32 {
+            fs::write(file(i), format!("include {}.cfg\n", i + 1)).expect("write");
+        }
+        fs::write(file(32), "k = 1\n").expect("write");
+        let table = parse_cfg_file(&file(0), &mut Vec::new()).expect("32 nested includes");
+        assert_eq!(table["k"].as_integer(), Some(1));
+
+        fs::write(file(32), "\ninclude 33.cfg\n").expect("write");
+        fs::write(file(33), "k = 1\n").expect("write");
+        match parse_cfg_file(&file(0), &mut Vec::new()) {
+            Err(ImportError::CfgParse { line, message, .. }) => {
+                assert_eq!(line, 2);
+                assert!(message.contains("more than 32"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn variable_refs_scan_is_linear_and_unchanged() {
+        assert_eq!(find_variable_refs("${a} ${b ${c} ${"), ["${a}", "${b ${c}"]);
+        assert_eq!(find_variable_refs("${} @M@ ${x"), ["${}", "@M@"]);
+        let started = std::time::Instant::now();
+        assert!(find_variable_refs(&"${".repeat(500_000)).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

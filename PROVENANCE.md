@@ -10,7 +10,7 @@ Relationship is one of: **own work**, **adapted** (includes copied or translated
 | `crust-recordstream/src/tls.rs`: CA bundle path list | libslink 4.4.0 `network.c` | Apache-2.0 | adapted (copied list) | Attributed |
 | `crust-recordstream/tests/recordstream_tests.rs`: state file values | libslink 4.4.0 `statefile.c` and its tests | Apache-2.0 | adapted | Attributed |
 | `crust-recordstream`: other files | this project | Apache-2.0 | own work | No adaptation recorded |
-| `crust-config/src/import.rs`: `.cfg` parser | SeisComP public configuration documentation | n/a | interface facts only | Rewritten from a specification by an implementer who did not see the earlier code. SeisComP source had been read for the earlier code |
+| `crust-config/src/import.rs`: `.cfg` parser | SeisComP public configuration documentation; the importer behaviour already tested in [#21](https://github.com/kroniz-utab/crustcomp-sdk/pull/21) for `include` and `del`, which that documentation does not fully describe | n/a | interface facts only | Rewritten from a specification by an implementer who did not see the earlier code. SeisComP source had been read for the earlier code |
 | `crust-config`: other files | this project | Apache-2.0 | own work | No adaptation recorded |
 | `crust-inventory`: SC3ML response handling | SeisComP schema and tools | AGPL-3.0 | not verified | Not verified |
 | `crust-inventory`: model and merge | SeisComP `common` and `main` inventory tools, cited in crustcomp research notes | AGPL-3.0 | reference read | No adaptation recorded |
