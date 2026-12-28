@@ -2,6 +2,10 @@
 
 Each crate has its own version. Entries are grouped by release date.
 
+## Unreleased
+
+- **`crust-recordstream`**: `RecordStream::connect_with_status` reports into a `ConnectionStatus` the caller made, so failures before the first connection can be read.
+
 ## 2026-12-27
 
 | Crate | Version | Before |

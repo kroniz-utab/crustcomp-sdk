@@ -413,8 +413,19 @@ impl RecordStream {
     /// `slink://`/`slinks://`) and performing initial SeedLink connection when using SeedLink.
     ///
     /// It does not return until the first SeedLink connection is up, so
-    /// [`Self::connection_status`] is only available from then on.
+    /// [`Self::connection_status`] is only available from then on. Use
+    /// [`Self::connect_with_status`] to see why it is still waiting.
     pub async fn connect(config: RecordStreamConfig) -> Result<Self, RecordStreamError> {
+        Self::connect_with_status(config, ConnectionStatus::default()).await
+    }
+
+    /// [`Self::connect`] that reports into the caller's `status`, which another task can read
+    /// while this waits for the first connection. Reusing one status for a later stream keeps its
+    /// reconnect count, last error and warning rate limit.
+    pub async fn connect_with_status(
+        config: RecordStreamConfig,
+        status: ConnectionStatus,
+    ) -> Result<Self, RecordStreamError> {
         let mut hs = ClientHandshake::new(config.user_agent.clone(), config.streams.clone());
         hs.dialup = config.dialup;
         hs.batch_mode = config.batch_mode;
@@ -469,7 +480,7 @@ impl RecordStream {
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
                     v3_auth_warned,
-                    status: ConnectionStatus::default(),
+                    status,
                 })
             }
             StreamEndpoint::Auto { shm_path, remote } => {
@@ -501,7 +512,7 @@ impl RecordStream {
                         ring_epoch: None,
                         rejected_stations: Vec::new(),
                         v3_auth_warned,
-                        status: ConnectionStatus::default(),
+                        status,
                     });
                 }
 
@@ -530,7 +541,7 @@ impl RecordStream {
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
                     v3_auth_warned,
-                    status: ConnectionStatus::default(),
+                    status,
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -555,7 +566,7 @@ impl RecordStream {
                     ring_epoch: None,
                     rejected_stations: Vec::new(),
                     v3_auth_warned,
-                    status: ConnectionStatus::default(),
+                    status,
                 };
                 stream.ensure_seedlink_connected(None).await?;
                 Ok(stream)
@@ -1722,6 +1733,7 @@ impl RecordStream {
                 Err(e @ RecordStreamError::NoStationsAccepted(_))
                     if self.session.protocol.is_none() =>
                 {
+                    self.status.fatal(&e, sl.endpoint.auth.as_ref());
                     return Err(e);
                 }
                 Err(e) => {
