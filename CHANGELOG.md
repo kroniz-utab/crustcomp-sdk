@@ -4,6 +4,7 @@ Each crate has its own version. Entries are grouped by release date.
 
 ## Unreleased
 
+- **`crust-marketplace`**: `build_plugin_archive_bytes_with_files` puts extra files, such as licence texts, into a Plugin archive. `build_plugin_archive_bytes` produces the same bytes as before.
 - **`crust-recordstream`**: `RecordStream::connect_with_status` reports into a `ConnectionStatus` the caller made, so failures before the first connection can be read.
 
 ## 2026-12-27

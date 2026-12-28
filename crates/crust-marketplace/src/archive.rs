@@ -97,8 +97,41 @@ pub fn verify_ed25519_hex(
 pub fn build_plugin_archive_bytes(
     input: &PluginArchiveInput<'_>,
 ) -> Result<Vec<u8>, MarketplaceError> {
+    build_plugin_archive_bytes_with_files(input, &[])
+}
+
+/// [`build_plugin_archive_bytes`] plus `extra_files`, given as `(relative path, bytes)` pairs.
+///
+/// Licence texts travel this way. The files are written after the entrypoint, in the order given.
+/// A path that is unsafe, or that collides with `plugin.toml`, `defaults.toml`, the entrypoint or
+/// another extra file, is refused.
+pub fn build_plugin_archive_bytes_with_files(
+    input: &PluginArchiveInput<'_>,
+    extra_files: &[(&str, &[u8])],
+) -> Result<Vec<u8>, MarketplaceError> {
     validate_plugin_name(&input.manifest.name)?;
     let entrypoint = validate_relative_path("entrypoint", &input.manifest.entrypoint)?;
+
+    let mut taken = vec![
+        PathBuf::from("plugin.toml"),
+        PathBuf::from("defaults.toml"),
+        entrypoint.clone(),
+    ];
+    let mut extras = Vec::with_capacity(extra_files.len());
+    for &(raw, bytes) in extra_files {
+        let path = validate_relative_path("extra file", raw)?;
+        // A file cannot also be a directory, so a shared prefix collides too.
+        if taken
+            .iter()
+            .any(|other| path.starts_with(other) || other.starts_with(&path))
+        {
+            return Err(MarketplaceError::InvalidArchive {
+                reason: format!("extra file '{raw}' collides with another file in the archive"),
+            });
+        }
+        taken.push(path.clone());
+        extras.push((path, bytes));
+    }
 
     let mut tar_buf = Vec::new();
     {
@@ -122,6 +155,9 @@ pub fn build_plugin_archive_bytes(
         }
 
         append_tar_file(&mut builder, &entrypoint, input.binary_bytes, 0o755)?;
+        for (path, bytes) in extras {
+            append_tar_file(&mut builder, &path, bytes, 0o644)?;
+        }
         builder
             .finish()
             .map_err(|err| MarketplaceError::InvalidArchive {
@@ -498,6 +534,63 @@ mod tests {
         })
         .expect_err("reserved name must be refused");
         assert!(err.to_string().contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn extra_files_refuse_unsafe_and_colliding_paths() {
+        let manifest = PluginManifest {
+            name: "seedcrust".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            entrypoint: "bin/seedcrust".to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+        let input = PluginArchiveInput {
+            manifest: &manifest,
+            defaults_toml: None,
+            binary_bytes: b"x",
+        };
+        let build = |paths: &[&str]| {
+            let files: Vec<(&str, &[u8])> = paths.iter().map(|p| (*p, &b"text"[..])).collect();
+            build_plugin_archive_bytes_with_files(&input, &files)
+        };
+
+        for bad in [
+            "",
+            ".",
+            "/etc/passwd",
+            "../LICENSE",
+            "a/../../b",
+            "a\\b",
+            "a\0b",
+        ] {
+            let err = build(&[bad]).expect_err(bad);
+            assert!(
+                matches!(err, MarketplaceError::InvalidIdentifier { .. }),
+                "{bad:?}: {err}"
+            );
+        }
+        for colliding in [
+            &["plugin.toml"][..],
+            &["./defaults.toml"],
+            &["bin/seedcrust"],
+            &["bin"],
+            &["bin/seedcrust/LICENSE"],
+            &["LICENSE", "./LICENSE"],
+            &["texts", "texts/LICENSE"],
+        ] {
+            let err = build(colliding).expect_err(colliding[0]);
+            assert!(err.to_string().contains("collides"), "{colliding:?}: {err}");
+        }
+
+        let ok = ["LICENSE", "bin/NOTICE"];
+        assert_eq!(build(&ok).expect("first"), build(&ok).expect("second"));
     }
 
     #[test]

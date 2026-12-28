@@ -966,7 +966,9 @@ fn verify_activated_plugin_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::{PluginArchiveInput, build_plugin_archive_bytes};
+    use crate::archive::{
+        PluginArchiveInput, build_plugin_archive_bytes, build_plugin_archive_bytes_with_files,
+    };
 
     fn sample_manifest(name: &str, version: &str) -> PluginManifest {
         PluginManifest {
@@ -1064,6 +1066,43 @@ mod tests {
             fs::read_to_string(&override_path).expect("read override"),
             "port = 19999\n"
         );
+    }
+
+    #[test]
+    fn extra_files_are_installed_and_replaced_on_upgrade() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = init_root(&temp);
+        let write = |version: &str, files: &[(&str, &[u8])]| {
+            let manifest = sample_manifest("seedcrust", version);
+            let input = PluginArchiveInput {
+                manifest: &manifest,
+                defaults_toml: None,
+                binary_bytes: b"bin",
+            };
+            let bytes = build_plugin_archive_bytes_with_files(&input, files).expect("archive");
+            let path = temp.path().join(format!("{version}.tar.zst"));
+            fs::write(&path, bytes).expect("write archive");
+            path.to_str().expect("utf8").to_string()
+        };
+        let dir = root.plugins_dir().join("seedcrust");
+        let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+
+        // An archive without extra files, as every older one, still installs.
+        install_target(&root, &write("0.1.0", &[]), false, false).expect("install old");
+        assert_eq!(read("LICENSE"), None);
+
+        let v2 = write(
+            "0.2.0",
+            &[("LICENSE", b"v2 licence"), ("NOTICE", b"v2 notice")],
+        );
+        upgrade_target(&root, &v2, false).expect("upgrade to v2");
+        assert_eq!(read("LICENSE").as_deref(), Some("v2 licence"));
+        assert_eq!(read("NOTICE").as_deref(), Some("v2 notice"));
+
+        let v3 = write("0.3.0", &[("LICENSE", b"v3 licence")]);
+        upgrade_target(&root, &v3, false).expect("upgrade to v3");
+        assert_eq!(read("LICENSE").as_deref(), Some("v3 licence"));
+        assert_eq!(read("NOTICE"), None);
     }
 
     #[test]
