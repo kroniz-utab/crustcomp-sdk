@@ -69,7 +69,11 @@ enum Then {
 }
 
 async fn spawn_server(then: Then) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spawn_server_on(0, then).await
+}
+
+async fn spawn_server_on(port: u16, then: Then) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         for connection in 1u64.. {
@@ -117,7 +121,15 @@ fn record() -> Vec<u8> {
 }
 
 async fn connect(then: Then) -> (RecordStream, ConnectionStatus) {
-    let mut endpoint = SeedLinkEndpoint::plaintext("127.0.0.1", spawn_server(then).await);
+    let cfg = config(spawn_server(then).await, then);
+    let mut stream = RecordStream::connect(cfg).await.unwrap();
+    assert!(stream.next_record().await.unwrap().is_some());
+    let status = stream.connection_status();
+    (stream, status)
+}
+
+fn config(port: u16, then: Then) -> RecordStreamConfig {
+    let mut endpoint = SeedLinkEndpoint::plaintext("127.0.0.1", port);
     endpoint.auth = Some(AuthCredentials::UserPass {
         username: "user".into(),
         password: "secret-password".into(),
@@ -145,10 +157,7 @@ async fn connect(then: Then) -> (RecordStream, ConnectionStatus) {
         max: Duration::from_millis(5),
         multiplier: 1.0,
     };
-    let mut stream = RecordStream::connect(cfg).await.unwrap();
-    assert!(stream.next_record().await.unwrap().is_some());
-    let status = stream.connection_status();
-    (stream, status)
+    cfg
 }
 
 async fn wait_for_failures(status: &ConnectionStatus, attempts: u32) {
@@ -237,4 +246,66 @@ async fn a_connection_lost_during_request_info_is_recorded() {
     // The first connection has closed by now, which only the request notices.
     assert!(stream.request_info(InfoLevel::Id).await.is_err());
     assert!(status.last_error().is_some());
+}
+
+#[tokio::test]
+async fn failures_before_the_first_connection_are_readable() {
+    let (_logs, _guard) = Logs::capture();
+    // A port nothing listens on yet.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+
+    let status = ConnectionStatus::default();
+    let connecting = tokio::spawn(RecordStream::connect_with_status(
+        config(port, Then::Serve),
+        status.clone(),
+    ));
+    wait_for_failures(&status, 3).await;
+    assert!(!status.last_error().unwrap().message.is_empty());
+    assert!(!connecting.is_finished());
+
+    spawn_server_on(port, Then::Serve).await;
+    let mut stream = timeout(LIMIT, connecting).await.unwrap().unwrap().unwrap();
+    assert_eq!((status.reconnects(), status.failed_attempts()), (0, 0));
+    // The stream goes on reporting into the same status.
+    for _ in 0..2 {
+        assert!(stream.next_record().await.unwrap().is_some());
+    }
+    assert_eq!(status.reconnects(), 1);
+}
+
+#[tokio::test]
+async fn an_echoed_password_is_redacted_before_the_first_connection() {
+    let (logs, _guard) = Logs::capture();
+    let then = Then::Echo("DATA");
+    let port = spawn_server(then).await;
+    // The mock behaves on its first connection only.
+    drop(tokio::net::TcpStream::connect(("127.0.0.1", port)).await);
+
+    let status = ConnectionStatus::default();
+    let connecting = tokio::spawn(RecordStream::connect_with_status(
+        config(port, then),
+        status.clone(),
+    ));
+    wait_for_failures(&status, 2).await;
+    connecting.abort();
+    let message = status.last_error().unwrap().message;
+    assert!(message.contains("no such login <redacted>"), "{message}");
+    assert!(!logs.text().contains("secret-password"), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn a_refused_station_at_startup_is_recorded() {
+    let (_logs, _guard) = Logs::capture();
+    let mut cfg = config(spawn_server(Then::RejectOne).await, Then::RejectOne);
+    cfg.streams.retain(|s| s.station_id == "XX_NOPE");
+    let status = ConnectionStatus::default();
+    let result = RecordStream::connect_with_status(cfg, status.clone()).await;
+    assert!(matches!(
+        result.err(),
+        Some(RecordStreamError::NoStationsAccepted(_))
+    ));
+    let message = status.last_error().unwrap().message;
+    assert!(!message.contains("secret-password"), "{message}");
 }
