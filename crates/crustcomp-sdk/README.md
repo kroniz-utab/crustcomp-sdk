@@ -12,4 +12,4 @@ cargo add crustcomp-sdk
 
 ## License
 
-Apache-2.0.
+Apache-2.0. See `LICENSE` and `NOTICE` in this package.

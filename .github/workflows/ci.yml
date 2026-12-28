@@ -35,3 +35,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo package --workspace --no-verify
+      - run: scripts/check-packages.sh
