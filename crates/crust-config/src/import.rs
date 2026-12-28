@@ -934,6 +934,7 @@ pub fn parse_cfg_str(
     Ok((table, warnings))
 }
 
+/// Parse one file under `initial_ns`; a canonical path already read in this parse is ignored.
 fn parse_cfg_recursive(
     path: &Path,
     initial_ns: &[String],
@@ -943,24 +944,76 @@ fn parse_cfg_recursive(
         path: path.to_path_buf(),
         source,
     })?;
-    if let Some(root) = ctx.containment_root
-        && !canonical.starts_with(root)
+    load_cfg(canonical, path, 1, initial_ns, ctx)
+}
+
+fn load_cfg(
+    canonical: PathBuf,
+    source: &Path,
+    line: usize,
+    namespace: &[String],
+    ctx: &mut CfgParseCtx<'_>,
+) -> Result<(), ImportError> {
+    if ctx
+        .containment_root
+        .is_some_and(|root| !canonical.starts_with(root))
     {
         return Err(ImportError::CfgParse {
-            path: path.to_path_buf(),
-            line: 1,
-            message: format!(
-                "config path '{}' escapes root '{}'",
-                path.display(),
-                root.display()
-            ),
+            path: source.to_owned(),
+            line,
+            message: format!("config path '{}' escapes root", canonical.display()),
         });
     }
-    if !ctx.visited.insert(canonical) {
+    if !ctx.visited.insert(canonical.clone()) {
         return Ok(());
     }
-    let content = read_lossy(path, ctx.warnings)?;
-    parse_cfg_content(&content, path, initial_ns, ctx)
+    let content = read_lossy(&canonical, ctx.warnings)?;
+    parse_cfg_content(&content, &canonical, namespace, ctx)
+}
+
+fn include_file(
+    target: &str,
+    path: &Path,
+    line_no: usize,
+    namespace: &[String],
+    ctx: &mut CfgParseCtx<'_>,
+) -> Result<(), ImportError> {
+    let resolved = path.parent().unwrap_or(Path::new("")).join(target);
+    match fs::canonicalize(&resolved) {
+        Ok(file)
+            if file.is_file()
+                || ctx
+                    .containment_root
+                    .is_some_and(|root| !file.starts_with(root)) =>
+        {
+            return load_cfg(file, path, line_no, namespace, ctx);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(root) = ctx.containment_root
+                && is_nonexistent_path_outside_root(&resolved, root)?
+            {
+                return Err(ImportError::CfgParse {
+                    path: path.to_owned(),
+                    line: line_no,
+                    message: format!("include path '{}' escapes root", resolved.display()),
+                });
+            }
+        }
+        Err(source) => {
+            return Err(ImportError::Io {
+                path: resolved,
+                source,
+            });
+        }
+    }
+    ctx.warnings.push(ImportWarning {
+        source: path.to_owned(),
+        line: Some(line_no),
+        key: None,
+        message: format!("included file '{}' not found; skipped", resolved.display()),
+    });
+    Ok(())
 }
 
 fn parse_cfg_content(
@@ -1141,28 +1194,24 @@ fn parse_logical_line(
             pos += 1;
         }
 
-        if lhs == "include" && !starts_with_op(&line[pos..]) {
+        let name = lhs.as_str();
+        if matches!(name, "del" | "include") && !starts_with_op(&line[pos..]) {
             let (raw_rval, next_pos) = read_rvalue_slice(line, pos, !ns_stack.is_empty());
             pos = next_pos;
-            let parsed = parse_rvalue(raw_rval, path, line_no)?;
-            if let Some(first) = parsed.items.first() {
-                handle_include(&first.text, path, line_no, ns_stack, ctx)?;
-            }
-            continue;
-        }
-
-        if lhs == "del" && !starts_with_op(&line[pos..]) {
-            let (raw_rval, next_pos) = read_rvalue_slice(line, pos, !ns_stack.is_empty());
-            pos = next_pos;
-            let parsed = parse_rvalue(raw_rval, path, line_no)?;
-            let prefix = flatten_ns_prefix(ns_stack);
-            for item in parsed.items {
-                let target = if prefix.is_empty() {
-                    item.text
-                } else {
-                    format!("{prefix}.{}", item.text)
-                };
-                ctx.symbols.retain(|(k, _, _)| k != &target);
+            let items = parse_rvalue(raw_rval, path, line_no)?.items;
+            if name == "include" {
+                if let Some(first) = items.first() {
+                    include_file(&first.text, path, line_no, &ns_stack.concat(), ctx)?;
+                }
+            } else {
+                let mut prefix = flatten_ns_prefix(ns_stack);
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                for item in &items {
+                    let key = format!("{prefix}{}", item.text);
+                    ctx.symbols.retain(|(k, _, _)| k != &key);
+                }
             }
             continue;
         }
@@ -1311,81 +1360,6 @@ fn read_rvalue_slice(line: &str, start: usize, inside_ns: bool) -> (&str, usize)
     }
 
     (&line[start..], line.len())
-}
-
-fn handle_include(
-    target: &str,
-    current_path: &Path,
-    line_no: usize,
-    ns_stack: &[Vec<String>],
-    ctx: &mut CfgParseCtx<'_>,
-) -> Result<(), ImportError> {
-    let resolved = if Path::new(target).is_absolute() {
-        PathBuf::from(target)
-    } else if let Some(parent) = current_path.parent() {
-        parent.join(target)
-    } else {
-        PathBuf::from(target)
-    };
-
-    let canonical = match fs::canonicalize(&resolved) {
-        Ok(canon) => canon,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(root) = ctx.containment_root
-                && is_nonexistent_path_outside_root(&resolved, root)?
-            {
-                return Err(ImportError::CfgParse {
-                    path: current_path.to_path_buf(),
-                    line: line_no,
-                    message: format!(
-                        "include path '{}' escapes root '{}'",
-                        resolved.display(),
-                        root.display()
-                    ),
-                });
-            }
-            ctx.warnings.push(ImportWarning {
-                source: current_path.to_path_buf(),
-                line: Some(line_no),
-                key: None,
-                message: format!("included file '{}' not found; skipped", resolved.display()),
-            });
-            return Ok(());
-        }
-        Err(source) => {
-            return Err(ImportError::Io {
-                path: resolved,
-                source,
-            });
-        }
-    };
-
-    if let Some(root) = ctx.containment_root
-        && !canonical.starts_with(root)
-    {
-        return Err(ImportError::CfgParse {
-            path: current_path.to_path_buf(),
-            line: line_no,
-            message: format!(
-                "include path '{}' escapes root '{}'",
-                resolved.display(),
-                root.display()
-            ),
-        });
-    }
-
-    if !canonical.is_file() {
-        ctx.warnings.push(ImportWarning {
-            source: current_path.to_path_buf(),
-            line: Some(line_no),
-            key: None,
-            message: format!("included file '{}' not found; skipped", resolved.display()),
-        });
-        return Ok(());
-    }
-
-    let inherited_ns: Vec<String> = ns_stack.iter().flat_map(|g| g.iter().cloned()).collect();
-    parse_cfg_recursive(&canonical, &inherited_ns, ctx)
 }
 
 fn is_nonexistent_path_outside_root(resolved: &Path, root: &Path) -> Result<bool, ImportError> {
@@ -1960,10 +1934,10 @@ single_ns { nested { k = "v" } }
     #[test]
     fn collects_warnings_for_legacy_options_and_references() {
         let raw = r#"
-plugins = ${plugins}, dbmysql, hypo71
-database.type = mysql
-database.parameters = sysop:pass@localhost/seiscomp
-autoloc.stationConfig = @DATADIR@/autoloc/station.conf
+plugins = ${extra_modules}, alpha_mod, beta_mod
+database.type = sample_backend
+database.parameters = sample_connection_value
+sample.layoutFile = @SAMPLE_DIR@/sample/layout.conf
 "#;
         let (tbl, warnings) = parse_cfg_str(raw, Path::new("global.cfg")).expect("parse");
         assert!(tbl.contains_key("plugins"));
@@ -1972,13 +1946,17 @@ autoloc.stationConfig = @DATADIR@/autoloc/station.conf
                 .iter()
                 .any(|w| w.key.as_deref() == Some("plugins") && w.message.contains(".so"))
         );
-        assert!(warnings.iter().any(|w| w.message.contains("${plugins}")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.message.contains("${extra_modules}"))
+        );
         assert!(
             warnings
                 .iter()
                 .any(|w| w.key.as_deref() == Some("database.parameters"))
         );
-        assert!(warnings.iter().any(|w| w.message.contains("@DATADIR@")));
+        assert!(warnings.iter().any(|w| w.message.contains("@SAMPLE_DIR@")));
     }
 
     #[test]
