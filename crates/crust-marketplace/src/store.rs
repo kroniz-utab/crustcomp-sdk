@@ -1085,24 +1085,25 @@ mod tests {
             path.to_str().expect("utf8").to_string()
         };
         let dir = root.plugins_dir().join("seedcrust");
-        let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+        let read = |name: &str| fs::read_to_string(dir.join(name)).expect(name);
+        let present = |name: &str| dir.join(name).try_exists().expect(name);
 
         // An archive without extra files, as every older one, still installs.
         install_target(&root, &write("0.1.0", &[]), false, false).expect("install old");
-        assert_eq!(read("LICENSE"), None);
+        assert!(!present("LICENSE"));
 
         let v2 = write(
             "0.2.0",
             &[("LICENSE", b"v2 licence"), ("NOTICE", b"v2 notice")],
         );
         upgrade_target(&root, &v2, false).expect("upgrade to v2");
-        assert_eq!(read("LICENSE").as_deref(), Some("v2 licence"));
-        assert_eq!(read("NOTICE").as_deref(), Some("v2 notice"));
+        assert_eq!(read("LICENSE"), "v2 licence");
+        assert_eq!(read("NOTICE"), "v2 notice");
 
         let v3 = write("0.3.0", &[("LICENSE", b"v3 licence")]);
         upgrade_target(&root, &v3, false).expect("upgrade to v3");
-        assert_eq!(read("LICENSE").as_deref(), Some("v3 licence"));
-        assert_eq!(read("NOTICE"), None);
+        assert_eq!(read("LICENSE"), "v3 licence");
+        assert!(!present("NOTICE"));
     }
 
     #[test]

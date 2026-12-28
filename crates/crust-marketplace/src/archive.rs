@@ -104,32 +104,58 @@ pub fn build_plugin_archive_bytes(
 ///
 /// Licence texts travel this way. The files are written after the entrypoint, in the order given.
 /// A path that is unsafe, or that collides with `plugin.toml`, `defaults.toml`, the entrypoint or
-/// another extra file, is refused.
+/// another extra file, is refused. Collisions ignore ASCII case, so that nothing is overwritten on
+/// a case-insensitive file system.
+///
+/// Input that [`extract_plugin_archive`] would refuse, by manifest or by size, is refused here too.
 pub fn build_plugin_archive_bytes_with_files(
     input: &PluginArchiveInput<'_>,
     extra_files: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, MarketplaceError> {
-    validate_plugin_name(&input.manifest.name)?;
-    let entrypoint = validate_relative_path("entrypoint", &input.manifest.entrypoint)?;
+    let entrypoint = validate_manifest(input.manifest)?;
+    let manifest_toml = input.manifest.to_toml_string()?;
 
-    let mut taken = vec![
-        PathBuf::from("plugin.toml"),
-        PathBuf::from("defaults.toml"),
-        entrypoint.clone(),
-    ];
+    let entries = 2 + usize::from(input.defaults_toml.is_some()) + extra_files.len();
+    if entries > MAX_ARCHIVE_ENTRIES {
+        return Err(MarketplaceError::InvalidArchive {
+            reason: format!("archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"),
+        });
+    }
+    let total_bytes = [
+        manifest_toml.len(),
+        input.defaults_toml.map_or(0, str::len),
+        input.binary_bytes.len(),
+    ]
+    .into_iter()
+    .chain(extra_files.iter().map(|(_, bytes)| bytes.len()))
+    .fold(0_u64, |total, len| total.saturating_add(len as u64));
+    if total_bytes > MAX_ARCHIVE_EXTRACTED_BYTES {
+        return Err(MarketplaceError::InvalidArchive {
+            reason: format!(
+                "archive exceeds maximum extracted size limit ({MAX_ARCHIVE_EXTRACTED_BYTES} bytes)"
+            ),
+        });
+    }
+
+    let mut taken = vec![PathBuf::from("plugin.toml"), PathBuf::from("defaults.toml")];
+    if collides(&taken, &entrypoint) {
+        return Err(MarketplaceError::InvalidArchive {
+            reason: format!(
+                "entrypoint '{}' collides with plugin.toml or defaults.toml",
+                input.manifest.entrypoint
+            ),
+        });
+    }
+    taken.push(folded(&entrypoint));
     let mut extras = Vec::with_capacity(extra_files.len());
     for &(raw, bytes) in extra_files {
         let path = validate_relative_path("extra file", raw)?;
-        // A file cannot also be a directory, so a shared prefix collides too.
-        if taken
-            .iter()
-            .any(|other| path.starts_with(other) || other.starts_with(&path))
-        {
+        if collides(&taken, &path) {
             return Err(MarketplaceError::InvalidArchive {
                 reason: format!("extra file '{raw}' collides with another file in the archive"),
             });
         }
-        taken.push(path.clone());
+        taken.push(folded(&path));
         extras.push((path, bytes));
     }
 
@@ -137,7 +163,6 @@ pub fn build_plugin_archive_bytes_with_files(
     {
         let mut builder = tar::Builder::new(&mut tar_buf);
 
-        let manifest_toml = input.manifest.to_toml_string()?;
         append_tar_file(
             &mut builder,
             Path::new("plugin.toml"),
@@ -170,6 +195,26 @@ pub fn build_plugin_archive_bytes_with_files(
             reason: format!("zstd compression failed: {err}"),
         }
     })
+}
+
+/// What a manifest must satisfy to be packed and installed. Returns the normalized entrypoint.
+fn validate_manifest(manifest: &PluginManifest) -> Result<PathBuf, MarketplaceError> {
+    validate_plugin_name(&manifest.name)?;
+    validate_identifier("version", &manifest.version)?;
+    validate_relative_path("entrypoint", &manifest.entrypoint)
+}
+
+fn folded(path: &Path) -> PathBuf {
+    path.as_os_str().to_ascii_lowercase().into()
+}
+
+/// Whether `path` names one of the `taken` (folded) files, or uses one as a directory or the other
+/// way round.
+fn collides(taken: &[PathBuf], path: &Path) -> bool {
+    let path = folded(path);
+    taken
+        .iter()
+        .any(|other| path.starts_with(other) || other.starts_with(&path))
 }
 
 fn append_tar_file<W: Write>(
@@ -403,9 +448,7 @@ pub fn extract_plugin_archive_with_limits(
         })?;
     let manifest = PluginManifest::from_toml_str(&manifest_path, &manifest_raw)?;
 
-    validate_plugin_name(&manifest.name)?;
-    validate_identifier("version", &manifest.version)?;
-    let entrypoint_rel = validate_relative_path("entrypoint", &manifest.entrypoint)?;
+    let entrypoint_rel = validate_manifest(&manifest)?;
     let entrypoint_path = dest_dir.join(&entrypoint_rel);
     if !entrypoint_path.is_file() {
         return Err(MarketplaceError::MissingEntrypoint {
@@ -584,6 +627,12 @@ mod tests {
             &["bin/seedcrust/LICENSE"],
             &["LICENSE", "./LICENSE"],
             &["texts", "texts/LICENSE"],
+            &["PLUGIN.TOML"],
+            &["Defaults.toml"],
+            &["Bin/SeedCrust"],
+            &["BIN"],
+            &["LICENSE", "license"],
+            &["Texts", "texts/LICENSE"],
         ] {
             let err = build(colliding).expect_err(colliding[0]);
             assert!(err.to_string().contains("collides"), "{colliding:?}: {err}");
@@ -591,6 +640,105 @@ mod tests {
 
         let ok = ["LICENSE", "bin/NOTICE"];
         assert_eq!(build(&ok).expect("first"), build(&ok).expect("second"));
+    }
+
+    #[test]
+    fn build_refuses_what_extraction_or_installation_would_not_survive() {
+        let manifest = PluginManifest {
+            name: "seedcrust".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            entrypoint: "seedcrust".to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+        let build = |manifest: &PluginManifest, binary: &[u8], files: &[(&str, &[u8])]| {
+            build_plugin_archive_bytes_with_files(
+                &PluginArchiveInput {
+                    manifest,
+                    defaults_toml: None,
+                    binary_bytes: binary,
+                },
+                files,
+            )
+        };
+
+        for entrypoint in ["plugin.toml", "./Plugin.TOML", "defaults.toml/x"] {
+            let mut bad = manifest.clone();
+            bad.entrypoint = entrypoint.to_string();
+            let err = build(&bad, b"x", &[]).expect_err(entrypoint);
+            assert!(err.to_string().contains("collides"), "{err}");
+        }
+
+        let mut bad = manifest.clone();
+        bad.version = "1.0 beta".to_string();
+        let err = build(&bad, b"x", &[]).expect_err("version extraction refuses");
+        assert!(
+            matches!(
+                err,
+                MarketplaceError::InvalidIdentifier {
+                    kind: "version",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+
+        // Manifest and binary take two of the entries.
+        let names: Vec<String> = (0..MAX_ARCHIVE_ENTRIES - 1)
+            .map(|i| format!("f{i}"))
+            .collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let err = build(&manifest, b"x", &files).expect_err("one entry too many");
+        assert!(err.to_string().contains("entry count"), "{err}");
+        let full = build(&manifest, b"x", &files[1..]).expect("entry limit");
+        let dest = TempDir::new().expect("tempdir");
+        extract_plugin_archive(&full, dest.path()).expect("installable at the entry limit");
+
+        // Zeroed pages stay untouched, because the size is checked before anything is packed.
+        let limit = usize::try_from(MAX_ARCHIVE_EXTRACTED_BYTES).expect("usize");
+        let huge = vec![0_u8; limit];
+        for (binary, files) in [
+            (&huge[..], &[][..]),
+            (&b"x"[..], &[("LICENSE", &huge[..])][..]),
+        ] {
+            let err = build(&manifest, binary, files).expect_err("too many bytes");
+            assert!(err.to_string().contains("size limit"), "{err}");
+        }
+    }
+
+    /// The tar bytes are pinned, not the `.tar.zst` digest, which a new zstd may change.
+    #[test]
+    fn archive_without_extra_files_is_unchanged() {
+        let manifest = PluginManifest {
+            name: "seedcrust".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            entrypoint: "bin/seedcrust".to_string(),
+            crustcomp_api: "^0.1.0".to_string(),
+            ipc_proto: "1.0".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            dependencies: Vec::new(),
+            provides: Vec::new(),
+            consumes: Vec::new(),
+        };
+        let archive = build_plugin_archive_bytes(&PluginArchiveInput {
+            manifest: &manifest,
+            defaults_toml: Some("port = 18000\n"),
+            binary_bytes: b"binary",
+        })
+        .expect("archive");
+        let tar = zstd::stream::decode_all(Cursor::new(archive)).expect("zstd");
+        assert_eq!(
+            sha256_hex(&tar),
+            "4f5b00808dbfcaeb6eca6bff124e99e623991e137e3d7bd245a620d3c3ddbfed"
+        );
     }
 
     #[test]
