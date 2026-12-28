@@ -1,3 +1,6 @@
+// Modified from EarthScope libslink 4.4.0 (statefile.c): adapted to Rust by kroniz-utab and contributors.
+// Copyright (C) 2024 Chad Trabant, EarthScope Data Services. Apache-2.0; see LICENSE and NOTICE.
+
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;

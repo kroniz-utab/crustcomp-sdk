@@ -1,3 +1,6 @@
+// Modified from EarthScope libslink 4.4.0 (network.c: CA bundle paths): adapted to Rust by kroniz-utab and contributors.
+// Copyright (C) 2025 Chad Trabant, EarthScope Data Services. Apache-2.0; see LICENSE and NOTICE.
+
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};

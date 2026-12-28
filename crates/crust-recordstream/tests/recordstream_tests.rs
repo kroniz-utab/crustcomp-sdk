@@ -1,3 +1,6 @@
+// Modified from EarthScope libslink 4.4.0 (statefile.c, tests/test_statefile.c, tests/fuzz/fuzz_statefile.c: state file test values): adapted to Rust by kroniz-utab and contributors.
+// Copyright (C) 2024-2025 Chad Trabant, EarthScope Data Services. Apache-2.0; see LICENSE and NOTICE.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
