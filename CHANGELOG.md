@@ -2,7 +2,21 @@
 
 Each crate has its own version. Entries are grouped by release date.
 
-## Unreleased
+## 2026-12-28
+
+| Crate | Version | Before |
+|---|---|---|
+| `crustcomp-sdk` | 0.3.0 | 0.2.0 |
+| `crust-plugin-sdk` | 0.2.0 | 0.1.2 |
+| `crust-marketplace` | 0.2.1 | 0.2.0 |
+| `crust-auth` | 0.2.1 | 0.2.0 |
+| `crust-recordstream` | 0.1.4 | 0.1.3 |
+| `crust-config` | 0.1.3 | 0.1.2 |
+| `crust-inventory`, `crust-ipc`, `crust-logging` | 0.1.2 | 0.1.1 |
+
+`crustcomp-sdk` and `crust-plugin-sdk` get a minor version only because of `expand_event_types` below; no signature changed.
+
+- **All crates**: the packages contain `LICENSE` and `NOTICE`, which earlier versions lacked. They require `crust-mseed` 0.1.4 and `crust-slink-proto` 0.1.5 where they use them.
 
 - **`crust-marketplace`**: `build_plugin_archive_bytes_with_files` puts extra files, such as licence texts, into a Plugin archive. Building now refuses input that could not be installed: colliding names (ignoring ASCII case), a version or size that extraction rejects. Valid input to `build_plugin_archive_bytes` produces the same bytes as before.
 - **`crust-recordstream`**: `RecordStream::connect_with_status` reports into a `ConnectionStatus` the caller made, so failures before the first connection can be read.
