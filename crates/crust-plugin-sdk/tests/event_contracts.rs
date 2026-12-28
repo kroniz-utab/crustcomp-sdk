@@ -857,9 +857,10 @@ fn query_geo_ordering_and_record_validation_edge_cases() {
         "other event".to_string(),
     ]);
     assert!(include_null);
-    assert!(expanded.contains(&"unknown".to_string()));
-    assert!(expanded.contains(&"induced earthquake".to_string()));
-    assert!(expanded.contains(&"duplicate".to_string()));
+    assert_eq!(
+        expanded,
+        ["unknown", "induced or triggered event", "other event"]
+    );
 
     let unknown_filter = EventSubscriptionFilter {
         event_types: vec!["unknown".to_string()],
