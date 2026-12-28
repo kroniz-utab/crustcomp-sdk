@@ -92,12 +92,12 @@ else
 fi
 
 # Refuse to publish crates that lack the licence files.
-pkg_dir=${CARGO_TARGET_DIR:-$ROOT/target}/package
-rm -f "$pkg_dir"/*.crate
+check_dir=$(mktemp -d)
+trap 'rm -rf "$check_dir"' EXIT
 allow_dirty=()
 if [ "${DRY_RUN:-0}" = "1" ]; then allow_dirty=(--allow-dirty); fi
-(cd "$ROOT" && cargo package --workspace --no-verify "${allow_dirty[@]}")
-"$ROOT/scripts/check-packages.sh" "$pkg_dir"
+(cd "$ROOT" && cargo package --workspace --no-verify --target-dir "$check_dir" "${allow_dirty[@]}")
+"$ROOT/scripts/check-packages.sh" "$check_dir/package"
 
 for crate in "${selected[@]}"; do
   found=0
