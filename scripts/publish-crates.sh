@@ -91,6 +91,14 @@ else
   selected=("${PUBLISH_ORDER[@]}")
 fi
 
+# Refuse to publish crates that lack the licence files.
+pkg_dir=${CARGO_TARGET_DIR:-$ROOT/target}/package
+rm -f "$pkg_dir"/*.crate
+allow_dirty=()
+if [ "${DRY_RUN:-0}" = "1" ]; then allow_dirty=(--allow-dirty); fi
+(cd "$ROOT" && cargo package --workspace --no-verify "${allow_dirty[@]}")
+"$ROOT/scripts/check-packages.sh" "$pkg_dir"
+
 for crate in "${selected[@]}"; do
   found=0
   for known in "${PUBLISH_ORDER[@]}"; do

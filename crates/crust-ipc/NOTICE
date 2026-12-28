@@ -1,2 +1,13 @@
 crustcomp-sdk
-Copyright 2026 kroniz-utab
+Copyright 2026 kroniz-utab and contributors
+
+Parts of crust-recordstream, which crustcomp-sdk re-exports, are adapted from
+EarthScope libslink 4.4.0 and modified from the C original: the state file
+handling (src/statefile.rs, from statefile.c), the list of CA bundle paths
+(src/tls.rs, from network.c) and test values (tests/recordstream_tests.rs,
+from statefile.c, tests/test_statefile.c and tests/fuzz/fuzz_statefile.c).
+The Apache License 2.0 text is in LICENSE.
+
+    Copyright (C) 2024-2025 Chad Trabant, EarthScope Data Services
+
+This file is shipped with every crate of this workspace.
