@@ -1,7 +1,33 @@
-# crustcomp-sdk
+<div align="center">
 
-Rust SDK crates for building CrustComP plugins, plus the `crustcomp-sdk`
-facade crate.
+<h1><img src="waveform.svg" alt="CrustComP SDK" width="100%"></h1>
+
+**Build CrustComP plugins in Rust with shared memory, station inventory, waveform streams and lifecycle management.**
+
+[![crates.io](https://img.shields.io/crates/v/crustcomp-sdk?style=flat-square)](https://crates.io/crates/crustcomp-sdk) · [API reference](https://docs.rs/crustcomp-sdk)
+
+**[Quick start](#quick-start)** · **[Crates](#crates)** · **[Development](#development)**
+
+</div>
+
+## Quick start
+
+Use `crustcomp_sdk::plugin` for host communication and `crustcomp_sdk::recordstream` to read waveforms. Run `crustcomp plugin new station-alerts` with the [CrustComP CLI](https://github.com/kroniz-utab/crustcomp) to generate a project.
+
+Add the combined crate to your Cargo project.
+
+```bash
+cargo add crustcomp-sdk
+```
+
+For a smaller dependency set, choose an individual crate.
+
+```bash
+cargo add crust-ipc     # IPC only
+cargo add crust-auth    # authentication only
+```
+
+## Crates
 
 | Crate | Description |
 | :--- | :--- |
@@ -14,19 +40,6 @@ facade crate.
 | [`crust-recordstream`](crates/crust-recordstream) | Async waveform consumer for shm/SeedLink transports |
 | [`crust-auth`](crates/crust-auth) | SHA-256 userpass, HTTP Digest, JWT/OIDC/JWKS, EIDA Auth Bridge |
 | [`crustcomp-sdk`](crates/crustcomp-sdk) | Facade re-exporting all of the above |
-
-## Quick start
-
-```bash
-cargo add crustcomp-sdk
-```
-
-Or add a single crate when that is all you need:
-
-```bash
-cargo add crust-ipc     # IPC only
-cargo add crust-auth    # authentication only
-```
 
 ## Development
 
